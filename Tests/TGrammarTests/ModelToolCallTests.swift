@@ -189,6 +189,28 @@ struct ModelToolCallTests {
         #expect(try !Self.accepts(format, "<think>reasoning</think>answer"))
     }
 
+    @Test(arguments: [false, true])
+    func qwenUnorderedParameterEndMasks(_ dynamic: Bool) throws {
+        let tool = ToolDeclaration.function(.init(name: "read", parameters: .object(properties: [
+            .init("a", .boolean), .init("b", .boolean), .init("c", .boolean),
+        ])))
+        let close = "</function>\n</tool_call>"
+        let field = "<parameter=b>True</parameter>"
+        let pieces = [close, "\n" + close, "\n\n" + close, field, "<eos>"]
+        let info = try TokenizerInfo(encodedVocab: pieces, stopTokenIDs: [4])
+        let compiler = GrammarCompiler(tokenizerInfo: info, dynamicCompilation: dynamic)
+        let grammar = try compiler.compile(toolCalls: [tool], model: .qwen35, choice: .required, reasoning: .disabled,
+                                           parallelCalls: false, anyOrder: true, maxWhitespaceCount: 1)
+        for (body, allowed) in [("", [0, 1, 3]), (field, [0, 1]), (field + "\n", [0])] {
+            var matcher = GrammarMatcher(grammar)
+            let accepted = matcher.acceptString("<tool_call>\n<function=read>\n" + body)
+            try #require(accepted)
+            var mask = TokenBitmask(vocabSize: pieces.count)
+            matcher.fillNextTokenBitmask(&mask)
+            #expect(pieces.indices.filter { mask[$0] } == allowed)
+        }
+    }
+
     /// The layouts the Qwen 3.5 and Qwen 3 Coder chat templates render for their own calls.
     @Test(arguments: [ToolCallDialect.qwen35, .qwen3Coder])
     func qwenXMLAcceptsTemplateLayouts(_ model: ToolCallDialect) throws {

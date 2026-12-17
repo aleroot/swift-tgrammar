@@ -87,8 +87,36 @@ struct GrammarFSMBuilder {
         }
     }
 
+    /// Unordered object tails choose a field and its continuation, or stop. Build
+    /// these branches with a common end instead of reducing an epsilon graph.
+    private static func referencePairs(_ body: GrammarExpr, _ grammar: GrammarStorage) -> FSMWithStartEnd? {
+        guard body.kind == .choices, body.count > 1 else { return nil }
+        var fsm = FSM()
+        let start = fsm.addState()
+        let end = fsm.addState()
+        var nullable = false
+        var fields = Set<Int32>(), continuations = Set<Int32>()
+        for id in body {
+            let branch = grammar.expr(id)
+            if branch.kind == .emptyString { nullable = true; continue }
+            guard branch.kind == .sequence, branch.count == 2,
+                  grammar.kind(of: branch[0]) == .ruleRef, grammar.kind(of: branch[1]) == .ruleRef else { return nil }
+            // Shared prefixes or suffixes need the general builder to merge their states.
+            let field = grammar.expr(branch[0])[0]
+            let continuation = grammar.expr(branch[1])[0]
+            guard fields.insert(field).inserted, continuations.insert(continuation).inserted else { return nil }
+            let middle = fsm.addState()
+            fsm.addRuleEdge(from: start, to: middle, ruleID: field)
+            fsm.addRuleEdge(from: middle, to: end, ruleID: continuation)
+        }
+        guard continuations.count > 1 else { return nil }
+        fsm.sortEdges()
+        return FSMWithStartEnd(fsm: fsm, start: start, ends: nullable ? [start, end] : [end])
+    }
+
     private static func buildRuleFSM(_ grammar: GrammarStorage, ruleID: Int32, makeRepeatRule: RegexFSMBuilder.RepeatRuleFactory?) throws(GrammarError) -> FSMWithStartEnd {
         let rule = grammar.rule(ruleID)
+        if let pairs = referencePairs(grammar.expr(rule.bodyExprID), grammar) { return pairs }
         return try buildExpressionFSM(grammar.expr(rule.bodyExprID), grammar, ruleName: rule.name, makeRepeatRule: makeRepeatRule)
     }
 

@@ -901,6 +901,9 @@ final class JSONSchemaConverter {
         let counted = min > 0 || max >= 0
         // MiniMax M3 elements are not padded: an empty element body is exactly empty.
         let emptyContent = style == .miniMaxM3XML ? empty() : (whitespaceSeparated || options.anyWhitespace ? whitespace() : empty())
+        // XML lists have the same whitespace after zero or more fields. Scan it once
+        // outside the subset rules. MiniMax M3 requires an empty list to have no padding.
+        let sharedWhitespace = !repeatedFields.isEmpty && !braces && whitespaceSeparated && style != .miniMaxM3XML
         // The closing brace ends every terminal alternative of the tail chain, as upstream's
         // `root_part_* [ \n\r\t]* "}"`. With the brace outside, the last tail rule would be
         // nullable and every value lookahead derived from it would complete at once, leaving
@@ -935,14 +938,14 @@ final class JSONSchemaConverter {
                 guard required.contains(properties[i].key) else { return false }
                 return anyOrder ? bit[i].map { used & $0 == 0 } ?? false : i >= index
             }
-            if !remainingRequired, count >= min { choices.append(closed([started ? end : emptyContent])) }
+            if !remainingRequired, count >= min { choices.append(sharedWhitespace ? empty() : closed([started ? end : emptyContent])) }
             if max < 0 || count < max {
                 let separator = started ? middle : first
                 if anyOrder {
                     for i in properties.indices {
                         let next = bit[i].map { used | $0 } ?? used
                         guard bit[i].map({ used & $0 == 0 }) ?? true, viable(index: 0, count: count + 1, used: next) else { continue }
-                        let field = started && !repeatedFields.isEmpty ? repeatedFields[i] : sequence([separator, fields[i]])
+                        let field = (started || sharedWhitespace) && !repeatedFields.isEmpty ? repeatedFields[i] : sequence([separator, fields[i]])
                         choices.append(sequence([field, tail(index: 0, count: count + 1, started: true, used: next)]))
                     }
                     if let extra, viable(index: 0, count: count + 1, used: used) {
@@ -969,6 +972,7 @@ final class JSONSchemaConverter {
             return ref(id)
         }
         let content = tail(index: 0, count: 0, started: false)
+        if sharedWhitespace { return sequence([content, end]) }
         return braces ? sequence([literal("{"), content]) : content
     }
 
