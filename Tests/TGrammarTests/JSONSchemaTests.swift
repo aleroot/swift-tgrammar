@@ -37,6 +37,23 @@ struct JSONSchemaTests {
         #expect(try accepts(fixture.schema, fixture.input, strict: fixture.strict) == fixture.accepted)
     }
 
+    @Test(arguments: [false, true])
+    func anyOrderFieldMasksDependOnEarlierKeys(_ dynamic: Bool) throws {
+        let schema = #"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"}},"required":["a"],"additionalProperties":false}"#
+        let pieces = ["}", #","a":1}"#, #","b":1}"#, #","c":1}"#, "<eos>"]
+        let info = try TokenizerInfo(encodedVocab: pieces, stopTokenIDs: [4])
+        let compiler = GrammarCompiler(tokenizerInfo: info, dynamicCompilation: dynamic)
+        let grammar = try compiler.compile(jsonSchema: schema, options: .init(anyWhitespace: true, anyOrder: true))
+        for (prefix, allowed) in [(#"{"a":1,"c":2"#, [0, 2]), (#"{"b":1,"c":2"#, [1])] {
+            var matcher = GrammarMatcher(grammar)
+            let accepted = matcher.acceptString(prefix)
+            try #require(accepted)
+            var mask = TokenBitmask(vocabSize: pieces.count)
+            matcher.fillNextTokenBitmask(&mask)
+            #expect(pieces.indices.filter { mask[$0] } == allowed)
+        }
+    }
+
     @Test func orderedPropertiesAndOptionalFields() throws {
         let schema = #"{"type":"object","properties":{"num":{"type":"integer"},"size":{"type":["number","null"]},"name":{"type":"string"}},"required":["size"]}"#
         for input in [#"{"size":null}"#, #"{"num":1,"size":3.14,"name":"foo"}"#] {

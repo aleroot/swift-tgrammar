@@ -878,6 +878,10 @@ final class JSONSchemaConverter {
             let value = try rule(property.value, depth: depth + 1, hint: hint + "_" + property.key)
             return try formatProperty(key: property.key, value: value, schema: property.value, hint: hint)
         }
+        // Share the key and value automaton across all subsets that can still emit this field.
+        let repeatedFields = anyOrder && fields.count > 2 ? fields.map { field in
+            ref(builder.addRule(hint: hint + "_field", bodyExprID: sequence([middle, field])))
+        } : []
         struct TailKey: Hashable { var index: Int; var count: Int; var started: Bool; var used: UInt64 }
         var tails: [TailKey: Int32] = [:]
         let anyOrder = self.anyOrder, properties = spec.properties, required = spec.required, max = spec.max
@@ -909,6 +913,7 @@ final class JSONSchemaConverter {
         // `"key3"` first when only `"key1"` or `"key2"` can still lead to three properties).
         let untracked = properties.indices.contains { bit[$0] == nil }
         func viable(index: Int, count: Int, used: UInt64) -> Bool {
+            if !counted { return true }
             let pending = properties.indices.count { i in
                 guard required.contains(properties[i].key) else { return false }
                 return anyOrder ? bit[i].map { used & $0 == 0 } ?? false : i >= index
@@ -937,7 +942,8 @@ final class JSONSchemaConverter {
                     for i in properties.indices {
                         let next = bit[i].map { used | $0 } ?? used
                         guard bit[i].map({ used & $0 == 0 }) ?? true, viable(index: 0, count: count + 1, used: next) else { continue }
-                        choices.append(sequence([separator, fields[i], tail(index: 0, count: count + 1, started: true, used: next)]))
+                        let field = started && !repeatedFields.isEmpty ? repeatedFields[i] : sequence([separator, fields[i]])
+                        choices.append(sequence([field, tail(index: 0, count: count + 1, started: true, used: next)]))
                     }
                     if let extra, viable(index: 0, count: count + 1, used: used) {
                         choices.append(sequence([separator, extra, tail(index: 0, count: count + 1, started: true, used: used)]))
