@@ -3,8 +3,13 @@
 enum JSONStringPatterns {
     private static let escape = #"\\u"#
 
+    private static let escapes = #"\\["\\/bfnrt]|"# + unicodeEscape()
+
     /// One decoded JSON string character: a raw scalar, a short escape or a Unicode escape.
-    static let scalar = #"([^\x00-\x1F"\\\uD800-\uDFFF]|\\["\\/bfnrt]|"# + unicodeEscape() + ")"
+    static let scalar = #"([^\x00-\x1F"\\\uD800-\uDFFF]|"# + escapes + ")"
+
+    /// Object keys exclude raw controls, quotes and backslashes. Escapes must decode to scalars.
+    static let keySuffix = #"([^\x00-\x1F"\\]|"# + escapes + #")*""#
 
     static let shortEscapes: [(Int32, String)] = [(8, "b"), (9, "t"), (10, "n"), (12, "f"), (13, "r"), (34, "\""), (47, "/"), (92, "\\")]
 

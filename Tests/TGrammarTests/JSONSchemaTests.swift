@@ -168,6 +168,19 @@ struct JSONSchemaTests {
         #expect((0 ..< 8).filter { mask.allows($0) } == [5])
     }
 
+    @Test(arguments: [false, true], [#"{}"#, #"{"ab":{"type":"boolean"}}"#])
+    func additionalKeyMasksCrossEscapesAndClosingQuotes(_ dynamic: Bool, properties: String) throws {
+        let schema = #"{"type":"object","properties":\#(properties),"additionalProperties":{"type":"integer"}}"#
+        let pieces = [#"":1}"#, #"😀":1}"#, #"\uD83D\uDE00":1}"#, #"\"":1}"#, #"\uD83D":1}"#, #"\uDE00":1}"#, #"\x":1}"#, "\n", "<eos>"]
+        let info = try TokenizerInfo(encodedVocab: pieces, stopTokenIDs: [8])
+        let compiler = GrammarCompiler(tokenizerInfo: info, dynamicCompilation: dynamic)
+        let grammar = try compiler.compile(jsonSchema: schema, options: .init(anyWhitespace: true))
+        var matcher = GrammarMatcher(grammar)
+        try #require(matcher.acceptString(#"{"a":2,"ax"#) == true)
+        let mask = matcher.nextTokenBitmask()
+        #expect(pieces.indices.filter { mask.allows(Int32($0)) } == [0, 1, 2, 3])
+    }
+
     @Test func additionalKeysCannotBypassKnownPropertyConstraints() throws {
         for name in ["name", "\"", "\\", "\n", "😀"] {
             let schema = JSONSchema.object(properties: [.init(name, .integer())], additionalProperties: .any)

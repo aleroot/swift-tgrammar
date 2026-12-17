@@ -28,7 +28,7 @@ final class JSONSchemaConverter {
     /// Rules the formatting hooks need to recognise, created on first use.
     var shared: [SharedRule: Int32] = [:]
     enum SharedRule: Hashable {
-        case whitespace, jsonCharacter, excludedJSONString
+        case whitespace, jsonKeySuffix, excludedJSONString
         case xmlString, xmlVariableName, xmlObject, xmlAny
         case cohereKey, cohereAnyScalar, cohereAnyList
         case gemmaStringContent, gemmaVariableName
@@ -99,7 +99,7 @@ final class JSONSchemaConverter {
     private static func sharedRuleHint(_ kind: SharedRule) -> String {
         switch kind {
         case .whitespace: "json_ws"
-        case .jsonCharacter: "json_char"
+        case .jsonKeySuffix: "json_key_suffix"
         case .excludedJSONString: "json_string_exclude"
         case .xmlString: "xml_string"
         case .xmlVariableName: "xml_variable_name"
@@ -554,15 +554,6 @@ final class JSONSchemaConverter {
 
     // MARK: Strings
 
-    func jsonCharacter() -> Int32 {
-        if let id = shared[.jsonCharacter] { return ref(id) }
-        let raw = builder.addCharacterClass([0 ... 31, 34 ... 34, 92 ... 92], isNegated: true)
-        let escaped = choice([regex(#"\\["\\/bfnrt]"#), regex(JSONStringPatterns.unicodeEscape())])
-        let id = builder.addRule(hint: "json_char", bodyExprID: choice([raw, escaped]))
-        shared[.jsonCharacter] = id
-        return ref(id)
-    }
-
     struct StringBounds {
         var min: Int
         var max: Int
@@ -889,7 +880,7 @@ final class JSONSchemaConverter {
         let trackedLimit = 12
         let order = anyOrder ? fields.indices.filter { spec.required.contains(spec.properties[$0].key) }
             + fields.indices.filter { !spec.required.contains(spec.properties[$0].key) } : []
-        if anyOrder, fields.count > 2, spec.min == 0, spec.max < 0, spec.required.count <= trackedLimit {
+        if anyOrder, fields.count > 2 || (fields.count == 2 && whitespaceSeparated), spec.min == 0, spec.max < 0, spec.required.count <= trackedLimit {
             // Keep the used-field mask in the parser instead of building a rule per subset.
             var list = [Int32(spec.required.count), Int32(Swift.min(fields.count, trackedLimit))]
             var entries = order.map { fields[$0] }
@@ -1067,10 +1058,15 @@ final class JSONSchemaConverter {
         if !options.excludes.isEmpty {
             return sequence([literal("\""), try excludingString(JSONStringPatterns.scalar + "*", hint: hint + "_key_exclude", closing: "\"", names: names)])
         }
-        if names.isEmpty { return sequence([literal("\""), repeatExpr(jsonCharacter(), min: 0), literal("\"")]) }
+        // Keep the closing quote in the automaton. A rule per character leaves
+        // multi-character tokens unresolved until the matcher replays them.
+        let suffix = try sharedRule(.jsonKeySuffix) { () throws(GrammarError) in
+            regex(JSONStringPatterns.keySuffix)
+        }
+        if names.isEmpty { return sequence([literal("\""), ref(suffix)]) }
         let trie = JSONKeyAutomata.Trie(names)
         let ids = trie.nodes.indices.map { builder.addEmptyRule(hint: hint + "_key_exclude_\($0)") }
-        let fallback = sequence([repeatExpr(jsonCharacter(), min: 0), literal("\"")])
+        let fallback = ref(suffix)
         for index in trie.nodes.indices {
             let node = trie.nodes[index]
             var choices: [Int32] = node.terminal ? [] : [literal("\"")]

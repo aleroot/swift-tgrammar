@@ -37,6 +37,9 @@ struct GrammarFSMBuilder {
 
     static func apply(_ grammar: inout GrammarStorage) throws(GrammarError) {
         var complete = CompactFSMAppender()
+        // XML string rules often exclude the same closing tag. With no triggers,
+        // the trie depends only on the excluded bytes and contains no rule IDs.
+        var exclusionTries: [[[UInt8]]: FSMWithStartEnd] = [:]
         var perRule: [(start: Int32, ends: [Int32], edgeCount: Int, nodeCount: Int)] = []
         let originalRuleCount = grammar.ruleCount
         // Compiling a regex rule may append rules (large bounded repetitions become repeat
@@ -50,7 +53,16 @@ struct GrammarFSMBuilder {
                 : nil
             var createdRepeatRules = false
             let fsm: FSMWithStartEnd
-            if let regexKey, let memoized = regexRuleAutomata.value(for: regexKey) {
+            if body.kind == .tagDispatch, body.count == GrammarStorage.tagDispatchTrailingWords {
+                let dispatch = builder.storage.tagDispatch(body)
+                if let cached = exclusionTries[dispatch.excludes] {
+                    fsm = cached
+                } else {
+                    guard let trie = tagDispatch(dispatch) else { throw .compilation("Failed to build tag dispatch FSM") }
+                    exclusionTries[dispatch.excludes] = trie
+                    fsm = trie
+                }
+            } else if let regexKey, let memoized = regexRuleAutomata.value(for: regexKey) {
                 fsm = memoized
             } else {
                 fsm = try buildRuleFSM(builder.storage, ruleID: ruleID) { hint, regex in
