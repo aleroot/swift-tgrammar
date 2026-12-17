@@ -148,6 +148,9 @@ enum StructureNormalizer {
             preconditionFailure("TagDispatch should not be in lookahead assertion")
         case .regex:
             preconditionFailure("Regex should not be in lookahead assertion")
+        case .unordered:
+            let rule = hoist(&rewriter, rewriter.builder.addExpr(expr))
+            return rewriter.builder.addSequence([rewriter.builder.addRuleRef(rule)])
         case .substring:
             preconditionFailure("Substring should not be in lookahead assertion")
         case .byteString, .characterClass, .characterClassStar, .ruleRef, .repeat, .token, .excludeToken, .tokenTagDispatch:
@@ -172,7 +175,7 @@ enum StructureNormalizer {
         case .tokenTagDispatch:
             let ruleID = hoist(&rewriter, rewriter.builder.addExpr(expr))
             return rewriter.builder.addChoices([rewriter.builder.addSequence([rewriter.builder.addRuleRef(ruleID)])])
-        case .regex, .substring:
+        case .regex, .substring, .unordered:
             return rewriter.builder.addExpr(expr)
         }
     }
@@ -209,7 +212,7 @@ enum StructureNormalizer {
                 let dispatch = rewriter.builder.addTagDispatch(rewriter.source.tagDispatch(child))
                 let ruleID = hoist(&rewriter, dispatch)
                 choices.append(rewriter.builder.addSequence([rewriter.builder.addRuleRef(ruleID)]))
-            case .tokenTagDispatch, .regex, .substring:
+            case .tokenTagDispatch, .regex, .substring, .unordered:
                 let ruleID = hoist(&rewriter, rewriter.builder.addExpr(child))
                 choices.append(rewriter.builder.addSequence([rewriter.builder.addRuleRef(ruleID)]))
             }
@@ -244,7 +247,7 @@ enum StructureNormalizer {
             case .tagDispatch:
                 let dispatch = rewriter.builder.addTagDispatch(rewriter.source.tagDispatch(child))
                 elements.append(rewriter.builder.addRuleRef(hoist(&rewriter, dispatch)))
-            case .tokenTagDispatch, .regex, .substring:
+            case .tokenTagDispatch, .regex, .substring, .unordered:
                 elements.append(rewriter.builder.addRuleRef(hoist(&rewriter, rewriter.builder.addExpr(child))))
             }
         }

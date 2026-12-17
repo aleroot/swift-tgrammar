@@ -45,6 +45,9 @@ extension GrammarStorage {
                 try s.check(count == 3 && ruleOK(value[0]) && value[1] >= 0 && (value[2] == -1 || value[2] >= value[1]), "Invalid repetition")
             case .token, .excludeToken:
                 try s.check((value.kind != .token || count > 0) && value.allSatisfy { $0 >= 0 }, "Empty token set or negative token ID")
+            case .unordered:
+                try s.check(count >= 4 && count.isMultiple(of: 2) && value[0] >= 0 && value[0] <= value[1]
+                    && value[1] <= 31 && value[1] <= (count - 2) / 2 && value.dropFirst(2).allSatisfy(ruleOK), "Invalid unordered field list")
             case .tokenTagDispatch:
                 try s.check(count >= 3 && value[0] >= 0 && 2 * Int(value[0]) + 3 <= count, "Invalid token dispatch")
                 let n = Int(value[0])
@@ -93,7 +96,7 @@ extension GrammarStorage {
             switch body.kind {
             case .choices:
                 for alternative in body where expr(alternative).kind != .emptyString { try validateSequence(expr(alternative)) }
-            case .tagDispatch, .tokenTagDispatch, .regex, .substring: break
+            case .tagDispatch, .tokenTagDispatch, .regex, .substring, .unordered: break
             default: throw .format("Rule body requires normalization")
             }
             if rule.lookaheadAssertionID >= 0 { try validateSequence(expr(rule.lookaheadAssertionID)) }

@@ -886,6 +886,31 @@ final class JSONSchemaConverter {
             let value = try rule(property.value, depth: depth + 1, hint: hint + "_" + property.key)
             return try formatProperty(key: property.key, value: value, schema: property.value, hint: hint)
         }
+        let trackedLimit = 12
+        let order = anyOrder ? fields.indices.filter { spec.required.contains(spec.properties[$0].key) }
+            + fields.indices.filter { !spec.required.contains(spec.properties[$0].key) } : []
+        if anyOrder, fields.count > 2, spec.min == 0, spec.max < 0, spec.required.count <= trackedLimit {
+            // Keep the used-field mask in the parser instead of building a rule per subset.
+            var list = [Int32(spec.required.count), Int32(Swift.min(fields.count, trackedLimit))]
+            var entries = order.map { fields[$0] }
+            if let extra { entries.append(extra) }
+            for field in entries {
+                let next = builder.addRule(hint: hint + "_field", bodyExprID: sequence([middle, field]))
+                let initial = whitespaceSeparated ? next : builder.addRule(hint: hint + "_first", bodyExprID: sequence([first, field]))
+                list.append(initial)
+                list.append(next)
+            }
+            let body = builder.addExpr(.unordered, list)
+            let nonempty = sequence([ref(builder.addRule(hint: hint + "_fields", bodyExprID: body)), end])
+            let content: Int32
+            if spec.required.isEmpty {
+                let padding = style != .miniMaxM3XML && (whitespaceSeparated || options.anyWhitespace)
+                content = choice([padding ? whitespace() : empty(), nonempty])
+            } else {
+                content = nonempty
+            }
+            return braces ? sequence([literal("{"), content, literal("}")]) : content
+        }
         // Share the key and value automaton across all subsets that can still emit this field.
         let repeatedFields = anyOrder && fields.count > 2 ? fields.map { field in
             ref(builder.addRule(hint: hint + "_field", bodyExprID: sequence([middle, field])))
@@ -898,12 +923,8 @@ final class JSONSchemaConverter {
         // most `trackedLimit` properties are tracked, required ones first; the rest may appear
         // any number of times. Should more than that many be required, their presence is
         // enforced by count alone, like upstream's any-order approximation.
-        let trackedLimit = 12
         var bit = [UInt64?](repeating: nil, count: properties.count)
-        if anyOrder {
-            let order = properties.indices.filter { required.contains(properties[$0].key) } + properties.indices.filter { !required.contains(properties[$0].key) }
-            for (position, i) in order.prefix(trackedLimit).enumerated() { bit[i] = 1 << UInt64(position) }
-        }
+        for (position, i) in order.prefix(trackedLimit).enumerated() { bit[i] = 1 << UInt64(position) }
         let untrackedRequired = properties.indices.contains { bit[$0] == nil && required.contains(properties[$0].key) }
         let min = anyOrder && untrackedRequired ? Swift.max(spec.min, required.count) : spec.min
         let counted = min > 0 || max >= 0

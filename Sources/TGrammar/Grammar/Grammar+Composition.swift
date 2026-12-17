@@ -18,6 +18,8 @@ extension GrammarBuilder {
                 var dispatch = source.tagDispatch(expr)
                 dispatch.tagRulePairs = dispatch.tagRulePairs.map { ($0.tag, ids[Int($0.ruleID)]) }
                 result = builder.addTagDispatch(dispatch)
+            case .unordered:
+                result = builder.addExpr(.unordered, Array(expr.prefix(2)) + expr.dropFirst(2).map { ids[Int($0)] })
             case .tokenTagDispatch:
                 var dispatch = source.tokenTagDispatch(expr)
                 dispatch.triggerRulePairs = dispatch.triggerRulePairs.map { ($0.tokenID, ids[Int($0.ruleID)]) }

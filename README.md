@@ -249,8 +249,11 @@ tokenizer instead of `tokenizer.json`, adopt `TokenizerVocabulary`; see
   whitespace inside arguments, so each model keeps its trained spacing.
 - `GrammarCompiler` caches are bounded by default (`defaultMaxCacheBytes`, scaled to the device)
   and are dropped on memory pressure. XGrammar's are unbounded.
-- `anyOrder` objects reject repeated declared keys and require required keys. XGrammar
-  approximates by counting.
+- `anyOrder` tracks up to 12 declared keys, with required keys first. Tracked keys cannot
+  repeat. Other keys can repeat. If more than 12 keys are required, the minimum property
+  count also includes the remaining required keys.
+- Printed grammars that use `Unordered(...)` and snapshots that contain expression kind 14
+  require a TGrammar reader that supports unordered field lists.
 - Typed Swift values replace dictionaries and Python handles. There is no mutable model registry:
   `ToolCallDialect` is a closed enum, and other formats are a `ToolCallSyntax` or a
   `StructuralFormat`.

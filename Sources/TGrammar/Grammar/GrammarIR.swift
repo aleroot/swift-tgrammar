@@ -33,6 +33,9 @@ public enum GrammarExprKind: Int32, Sendable {
     case regex = 12
     /// `[chunk0Length, bytes..., chunk1Length, bytes..., ...]`.
     case substring = 13
+    /// Nonempty field list: [required count, tracked count, (first rule, subsequent rule)×N].
+    /// Required fields come first. Fields after the tracked prefix can repeat.
+    case unordered = 14
 }
 
 /// A production rule.

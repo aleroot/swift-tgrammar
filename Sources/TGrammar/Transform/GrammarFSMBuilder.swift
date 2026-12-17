@@ -127,7 +127,7 @@ struct GrammarFSMBuilder {
         var ends: [Int32] = []
         try builder.build(expr, grammar, from: start, ends: &ends)
         var result = FSMWithStartEnd(fsm: builder.finish(), start: start, ends: ends)
-        if expr.kind != .tagDispatch, expr.kind != .tokenTagDispatch {
+        if expr.kind != .tagDispatch, expr.kind != .tokenTagDispatch, expr.kind != .unordered {
             result = result.reduced()
         }
         return result
@@ -256,6 +256,17 @@ struct GrammarFSMBuilder {
             try buildChoices(expr, grammar, from: start, ends: &ends)
         case .regex:
             try buildRegex(grammar.regexPattern(expr), isJSONString: grammar.regexIsJSONString(expr), from: start, ends: &ends)
+        case .unordered:
+            if expr.dropFirst(2).contains(where: grammar.allowsEmpty) {
+                throw .invalidGrammar("Unordered fields must consume input")
+            }
+            let next = target.addState()
+            for index in stride(from: 2, to: expr.count, by: 2) {
+                target.addRuleEdge(from: start, to: next, ruleID: expr[index])
+                target.addRuleEdge(from: next, to: next, ruleID: expr[index + 1])
+            }
+            target.sortEdges()
+            ends = [next]
         case .substring:
             append(SuffixAutomaton.build(chunks: grammar.substringChunks(expr)), from: start, ends: &ends)
         case .tagDispatch:

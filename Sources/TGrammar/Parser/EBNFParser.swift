@@ -23,6 +23,7 @@ struct EBNFParser {
         case "Token": try parseTokenSet()
         case "ExcludeToken": try parseExcludeToken()
         case "TokenTagDispatch": try parseTokenTagDispatch()
+        case "Unordered" where peek(1).kind == .lParen: try parseUnordered()
         case "Regex": try parseRegexMacro()
         case "Substring": try parseSubstringMacro()
         default: nil
@@ -553,6 +554,25 @@ struct EBNFParser {
 
     private mutating func parseExcludeToken() throws(GrammarError) -> Int32 {
         builder.addExcludeTokenSet(try parseTokenIDList(macro: "ExcludeToken"))
+    }
+
+    private mutating func parseUnordered() throws(GrammarError) -> Int32 {
+        consume()
+        let args = try parseMacroArguments()
+        let values = args.positional
+        guard args.named.isEmpty, values.count >= 4, values.count.isMultiple(of: 2),
+              case let .integer(required) = values[0], case let .integer(tracked) = values[1],
+              required >= 0, required <= tracked, tracked <= 31, tracked <= (values.count - 2) / 2 else {
+            throw error("Invalid unordered field list")
+        }
+        var payload = [Int32(required), Int32(tracked)]
+        for value in values.dropFirst(2) {
+            guard case let .identifier(name) = value, let id = builder.ruleID(named: name) else {
+                throw error("Expected an unordered field rule")
+            }
+            payload.append(id)
+        }
+        return builder.addExpr(.unordered, payload)
     }
 
     private mutating func parseTokenTagDispatch() throws(GrammarError) -> Int32 {

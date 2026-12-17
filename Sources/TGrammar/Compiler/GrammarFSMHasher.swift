@@ -397,7 +397,7 @@ struct GrammarFSMHasher {
                 hash = FSMHash.mixed(hash, referenced)
                 hash = FSMHash.mixed(hash, FSMHash.word(expr[1]))
                 hash = FSMHash.mixed(hash, FSMHash.word(expr[2]))
-            case .sequence, .choices, .tagDispatch, .tokenTagDispatch:
+            case .sequence, .choices, .tagDispatch, .tokenTagDispatch, .unordered:
                 return nil
             }
         }

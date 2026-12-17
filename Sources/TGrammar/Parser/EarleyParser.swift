@@ -24,7 +24,7 @@ struct ParserState: Hashable, Sendable {
     /// Progress inside the current element: byte index in a byte string, or remaining
     /// continuation bytes of the UTF-8 character being read by a character class.
     var subElementID: Int32 = 0
-    /// Number of completed iterations of a counted repetition.
+    /// Completed iterations of a counted repetition, or the used fields of an unordered list.
     var repeatCount: Int32 = 0
     /// Partial code point accumulated while reading a multi-byte character.
     var partialCodepoint: Int32 = 0
@@ -608,7 +608,12 @@ struct EarleyParser: Sendable {
     private mutating func predict(_ state: ParserState) -> (scanable: Bool, completable: Bool) {
         if state.ruleID != -1 {
             let stateFlags = tables.flags(of: state.elementID)
-            if stateFlags.contains(.nonTerminal) { expandNextRuleRefElementOnFSM(state) }
+            if stateFlags.contains(.nonTerminal) {
+                if tables.ruleFlags(of: state.ruleID).contains(.unordered) {
+                    return (false, expandUnordered(state, started: stateFlags.contains(.end)))
+                }
+                expandNextRuleRefElementOnFSM(state)
+            }
             return (stateFlags.contains(.scanable), stateFlags.contains(.end))
         }
         let sequence = tables.exprPayload(state.sequenceID)
@@ -697,6 +702,24 @@ struct EarleyParser: Sendable {
         }
         if isRuleNullable(refRuleID) { enqueue(state.moved(to: state.elementID + 1)) }
         enterRule(refRuleID, from: state, rightRecursionToRoot: rightRecursionToRoot)
+    }
+
+    /// Both list states have only field references. Their common target loops after
+    /// each field. Store the used bits in the waiting parent, local to this occurrence.
+    private mutating func expandUnordered(_ state: ParserState, started: Bool) -> Bool {
+        let list = tables.exprPayload(tables.bodyExprID(of: state.ruleID))
+        guard let target = tables.edges(of: state.elementID).first?.target else { return false }
+        let used = state.repeatCount
+        let required = (Int32(1) << list[0]) &- 1
+        for index in 0 ..< (list.count - 2) / 2 {
+            let bit: Int32 = index < list[1] ? 1 << index : 0
+            if used & bit != 0 { continue }
+            let field = list[2 * index + (started ? 3 : 2)]
+            let parent = state.moved(to: target, repeatCount: used | bit)
+            completableStates.appendToLastRow(CompletableEntry(ruleID: field, state: parent))
+            enterRule(field, from: state, rightRecursionToRoot: false)
+        }
+        return started && used & required == required
     }
 
     private mutating func expandNextRuleRefElementOnFSM(_ state: ParserState) {

@@ -54,6 +54,49 @@ struct JSONSchemaTests {
         }
     }
 
+    @Test func wideUnorderedObjectsKeepFieldHistoryAcrossCopiesAndRollback() throws {
+        let properties = (0 ..< 14).map { #""k\#($0)":{"type":"integer"}"# }.joined(separator: ",")
+        let schema = #"{"type":"object","properties":{\#(properties)},"required":["k13","k0"]}"#
+        let grammar = try Grammar(jsonSchema: schema, options: .init(anyWhitespace: true, anyOrder: true))
+        #expect(grammar.ruleCount < 100)
+        let info = try TokenizerInfo(encodedVocab: [String]())
+        let compiled = try GrammarCompiler(tokenizerInfo: info).compile(grammar)
+        let restored = try CompiledGrammar(serializedJSON: compiled.serializedJSON, tokenizerInfo: info)
+        for candidate in [compiled, restored] {
+            var matcher = GrammarMatcher(candidate, terminateWithoutStopToken: true)
+            try #require(matcher.acceptString(#"{"k13":1"#) == true)
+            var copy = matcher
+            #expect(copy.acceptString("}") == false)
+            #expect(copy.acceptString(#","k13":2"#) == false)
+            try #require(matcher.acceptString(#","k1":3"#) == true)
+            #expect(matcher.acceptString(#","k1":4"#) == false)
+            matcher.rollback()
+            for suffix in [#","k1":4,"k0":2}"#, #","k0":2,"k12":1,"k12":2}"#] {
+                var branch = matcher
+                #expect(branch.acceptString(suffix) == true)
+                #expect(branch.isCompleted)
+            }
+            #expect(copy.acceptString(#","k1":2,"k0":3}"#) == true)
+            #expect(copy.isCompleted)
+        }
+    }
+
+    @Test func nestedUnorderedObjectsRoundTripAndCompose() throws {
+        let schema = ##"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"child":{"$ref":"#"}},"required":["a"]}"##
+        let grammar = try Grammar(jsonSchema: schema, options: .init(anyWhitespace: true, anyOrder: true))
+        let printed = try Grammar(ebnf: grammar.description)
+        let restored = try Grammar(serializedJSON: grammar.serializedJSON)
+        let pair = Grammar.concatenating([printed, restored])
+        let compiler = GrammarCompiler(tokenizerInfo: try TokenizerInfo(encodedVocab: [String]()))
+        let compiled = try compiler.compile(pair)
+        var matcher = GrammarMatcher(compiled, terminateWithoutStopToken: true)
+        #expect(matcher.acceptString(#"{"a":1,"child":{"b":2}}"#) == false)
+        #expect(matcher.acceptString(#"{"child":{"a":1}}"#) == false)
+        #expect(matcher.acceptString(#"{"a":1,"child":{"a":2},"a":3}"#) == false)
+        #expect(matcher.acceptString(#"{"a":1,"child":{"b":2,"a":3}}{"b":1,"a":2}"#) == true)
+        #expect(matcher.isCompleted)
+    }
+
     @Test func orderedPropertiesAndOptionalFields() throws {
         let schema = #"{"type":"object","properties":{"num":{"type":"integer"},"size":{"type":["number","null"]},"name":{"type":"string"}},"required":["size"]}"#
         for input in [#"{"size":null}"#, #"{"num":1,"size":3.14,"name":"foo"}"#] {

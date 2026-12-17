@@ -297,6 +297,8 @@ enum UsedRulesAnalyzer {
             for childID in expr { collect(grammar, grammar.expr(childID), into: &queue) }
         case .ruleRef, .repeat:
             queue.append(expr[0])
+        case .unordered:
+            queue.append(contentsOf: expr.dropFirst(2))
         case .tagDispatch:
             for pair in grammar.tagDispatch(expr).tagRulePairs { queue.append(pair.ruleID) }
         case .tokenTagDispatch:
@@ -318,6 +320,9 @@ enum DeadCodeEliminator {
 
         func visit(_ rewriter: inout GrammarRewriter, _ expr: GrammarExpr) -> Int32 {
             switch expr.kind {
+            case .unordered:
+                let ids = expr.dropFirst(2).map { ruleIDMap[$0].unsafelyUnwrapped }
+                return rewriter.builder.addExpr(.unordered, Array(expr.prefix(2)) + ids)
             case .ruleRef:
                 return rewriter.builder.addRuleRef(ruleIDMap[expr[0]].unsafelyUnwrapped)
             case .repeat:
@@ -416,6 +421,9 @@ enum LookaheadAssertionAnalyzer {
             case .tokenTagDispatch:
                 for pair in grammar.tokenTagDispatch(body).triggerRulePairs { infos[Int(pair.ruleID)].isTriggeredByDispatch = true }
                 continue
+            case .unordered:
+                for id in body.dropFirst(2) { infos[Int(id)].isTriggeredByDispatch = true }
+                continue
             case .regex, .substring:
                 continue
             default:
@@ -485,6 +493,8 @@ enum AllowEmptyRuleAnalyzer {
             switch body.kind {
             case .tagDispatch, .tokenTagDispatch, .substring:
                 emptyRules.insert(ruleID)
+                continue
+            case .unordered:
                 continue
             case .regex:
                 // Parse errors are reported by the FSM builder later.

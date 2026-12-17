@@ -21,6 +21,7 @@ final class ParserTables: @unchecked Sendable {
         static let needsCaptureEvent = RuleFlags(rawValue: 1 << 2)
         static let isNullable = RuleFlags(rawValue: 1 << 3)
         static let isTagDispatch = RuleFlags(rawValue: 1 << 4)
+        static let unordered = RuleFlags(rawValue: 1 << 6)
         static let hasMasks = RuleFlags(rawValue: 1 << 5)
     }
 
@@ -117,6 +118,7 @@ final class ParserTables: @unchecked Sendable {
             let info = storage.suffixStopInfo(for: ruleID)
             let hasHidden = info.map { $0.hiddenSuffixBytes > 0 || $0.hiddenStopBytes > 0 } ?? false
             var flags: RuleFlags = []
+            if storage.kind(of: rule.bodyExprID) == .unordered { flags.insert(.unordered) }
             if rule.isLazy { flags.insert(.isLazy) }
             if rule.temperature != nil { flags.insert(.hasTemperature) }
             if storage.allowsEmpty(ruleID) { flags.insert(.isNullable) }

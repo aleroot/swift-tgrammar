@@ -101,6 +101,10 @@ struct GrammarPrinter {
             output += "ExcludeToken("
             printIntegerList(expr, into: &output)
             output += ")"
+        case .unordered:
+            output += "Unordered(\(expr[0]), \(expr[1])"
+            for id in expr.dropFirst(2) { output += ", " + storage.rule(id).name }
+            output += ")"
         case .tokenTagDispatch:
             printTokenTagDispatch(storage.tokenTagDispatch(expr), into: &output)
         case .regex:
