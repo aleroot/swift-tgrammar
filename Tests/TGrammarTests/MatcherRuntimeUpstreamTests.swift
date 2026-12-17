@@ -307,7 +307,7 @@ struct MatcherRuntimeUpstreamTests {
         (#"{"type":"number","minimum":1.5,"maximum":5.75}"#, ["5", "5.75"], ["6"]),
         (#"{"type":"number","maximum":-1.5}"#, ["-2", "-2.0"], ["-1"]),
         (#"{"type":"number","minimum":-3.14,"maximum":2.71828}"#, ["2", "2.71828"], ["3"]),
-    ])
+    ] as [(String, [String], [String])])
     func floatRangeBoundaries(_ schema: String, _ accepted: [String], _ rejected: [String]) throws {
         let grammar = try Grammar(jsonSchema: schema, options: .xgrammar)
         for value in accepted + rejected {

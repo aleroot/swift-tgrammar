@@ -112,11 +112,11 @@ struct LarkLanguageUpstreamTests {
     }
 
     @Test(arguments: [
-        ("start: <[0-2,1-3,3]>", [[Int32(0)], [1], [2], [3]], [[Int32(4)]]),
+        ("start: <[0-2,1-3,3]>", [[0], [1], [2], [3]], [[4]]),
         ("start: <[^1,3]>", [[0], [2], [4]], [[1], [3]]),
         ("start: <[*]>", [[0], [1], [2], [3], [4]], []),
         ("start: <[0]> <[2-3]>", [[0, 2], [0, 3]], [[0], [2, 0]]),
-    ])
+    ] as [(String, [[Int32]], [[Int32]])])
     func numericSpecialTokenSets(_ grammar: String, _ accepted: [[Int32]], _ rejected: [[Int32]]) throws {
         try Self.expectTokenLanguage(grammar, pieces: ["a", "b", "c", "d", "e"], accepted, rejected)
     }

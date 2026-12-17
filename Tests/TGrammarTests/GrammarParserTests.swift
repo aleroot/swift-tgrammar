@@ -40,7 +40,7 @@ struct GrammarParserTests {
         (#"root ::= "\n\t\r\"\\""# + "\n", #"root ::= (("\n\t\r\"\\"))"# + "\n"),
         (#"root ::= "\u0041\u0042\u0043\u00A9\u2603""# + "\n", #"root ::= (("ABC\xa9\u2603"))"# + "\n"),
         (#"root ::= "a\/b""# + "\n", #"root ::= (("a/b"))"# + "\n"),
-    ])
+    ] as [(String, String)])
     func elements(_ before: String, _ expected: String) throws {
         #expect(try raw(before) == expected)
     }
