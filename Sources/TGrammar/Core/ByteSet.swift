@@ -100,6 +100,7 @@ struct ByteSet: Hashable, Sendable {
         let low = Swift.max(range.lowerBound, 0)
         let high = Swift.min(range.upperBound, 255)
         if low > high { return }
+        if low == high { insert(UInt8(low)); return }
         for value in low ... high { insert(UInt8(value)) }
     }
 

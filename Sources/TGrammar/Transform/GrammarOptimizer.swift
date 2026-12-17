@@ -166,7 +166,6 @@ enum ByteStringFuser {
 /// of sequences without rule references (judged on the original grammar).
 enum RuleInliner {
     private struct Context {
-        var originalBodyIDs: [Int32]
         /// Per rule: `nil` unknown, else cached answer.
         var canInline: [Bool?]
     }
@@ -174,7 +173,6 @@ enum RuleInliner {
     static func apply(_ grammar: inout GrammarStorage) {
         var rewriter = InPlaceRewriter(storage: grammar)
         var context = Context(
-            originalBodyIDs: grammar.rules.map(\.bodyExprID),
             canInline: Array(repeating: nil, count: grammar.ruleCount)
         )
         let source = grammar
@@ -189,15 +187,16 @@ enum RuleInliner {
         }
         guard kind == .choices else { return rewriter.visitChildren(exprID, kind: kind, rewrite: recurse) }
 
-        let choiceIDs = Array(rewriter.builder.expr(exprID).data)
+        // Read slices from the original grammar so appends keep the builder buffer unique.
+        let choiceIDs = source.expr(exprID).data
         var newChoiceIDs: [Int32] = []
         var changed = false
         for (index, choiceID) in choiceIDs.enumerated() {
-            let choice = rewriter.builder.expr(choiceID)
+            let choice = source.expr(choiceID)
             var inlineRuleID: Int32 = -1
             if choice.kind == .sequence, choice.count > 0 {
-                let first = rewriter.builder.expr(choice[0])
-                if first.kind == .ruleRef, canInline(first[0], &context, rewriter.builder.storage, source) {
+                let first = source.expr(choice[0])
+                if first.kind == .ruleRef, canInline(first[0], &context, source) {
                     inlineRuleID = first[0]
                 }
             }
@@ -206,7 +205,7 @@ enum RuleInliner {
                 if !changed, newChoiceID != choiceID {
                     changed = true
                     newChoiceIDs.reserveCapacity(choiceIDs.count)
-                    newChoiceIDs.append(contentsOf: choiceIDs[..<index])
+                    newChoiceIDs.append(contentsOf: choiceIDs.prefix(index))
                 }
                 if changed { newChoiceIDs.append(newChoiceID) }
                 continue
@@ -214,14 +213,14 @@ enum RuleInliner {
             if !changed {
                 changed = true
                 newChoiceIDs.reserveCapacity(choiceIDs.count)
-                newChoiceIDs.append(contentsOf: choiceIDs[..<index])
+                newChoiceIDs.append(contentsOf: choiceIDs.prefix(index))
             }
             // Prepend each choice of the referenced rule to the rest of this sequence.
             var rest = Array(choice.data.dropFirst())
             for restIndex in rest.indices { rest[restIndex] = rewriter.visit(rest[restIndex], rewrite: recurse) }
-            let refChoiceIDs = Array(rewriter.builder.expr(context.originalBodyIDs[Int(inlineRuleID)]).data)
+            let refChoiceIDs = source.expr(source.rule(inlineRuleID).bodyExprID).data
             for refChoiceID in refChoiceIDs {
-                let refChoice = rewriter.builder.expr(refChoiceID)
+                let refChoice = source.expr(refChoiceID)
                 assert(refChoice.kind == .sequence)
                 var newSequence = Array(refChoice.data)
                 for elementIndex in newSequence.indices {
@@ -235,7 +234,7 @@ enum RuleInliner {
         return rewriter.builder.addChoices(newChoiceIDs)
     }
 
-    private static func canInline(_ ruleID: Int32, _ context: inout Context, _ storage: GrammarStorage, _ source: GrammarStorage) -> Bool {
+    private static func canInline(_ ruleID: Int32, _ context: inout Context, _ source: GrammarStorage) -> Bool {
         if let cached = context.canInline[Int(ruleID)] { return cached }
         let rule = source.rule(ruleID)
         // Budgeted, captured, suffix/stop, lazy and temperature rules carry runtime semantics
@@ -246,18 +245,18 @@ enum RuleInliner {
             return false
         }
         var result = true
-        let body = storage.expr(context.originalBodyIDs[Int(ruleID)])
+        let body = source.expr(rule.bodyExprID)
         if body.kind != .choices || body.isEmpty {
             result = false
         } else {
             for choiceID in body {
-                let choice = storage.expr(choiceID)
+                let choice = source.expr(choiceID)
                 if choice.kind == .emptyString {
                     result = false
                     break
                 }
                 assert(choice.kind == .sequence)
-                if choice.contains(where: { storage.kind(of: $0) == .ruleRef }) {
+                if choice.contains(where: { source.kind(of: $0) == .ruleRef }) {
                     result = false
                     break
                 }

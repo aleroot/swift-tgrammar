@@ -126,6 +126,28 @@ struct GrammarFSMBuilder {
         return FSMWithStartEnd(fsm: fsm, start: start, ends: nullable ? [start, end] : [end])
     }
 
+    /// A chain with only ASCII self-loops has no alternative paths to merge.
+    private static func isLinear(_ body: GrammarExpr, _ grammar: GrammarStorage) -> Bool {
+        guard body.kind == .choices, body.count == 1 else { return false }
+        let sequence = grammar.expr(body[0])
+        guard sequence.kind == .sequence else { return false }
+        var previousWasLoop = false
+        for id in sequence {
+            let element = grammar.expr(id)
+            switch element.kind {
+            case .byteString, .ruleRef:
+                previousWasLoop = false
+            case .characterClassStar:
+                guard !previousWasLoop, element.data.first == 0,
+                      element.data.dropFirst().allSatisfy({ (0 ... 127).contains($0) }) else { return false }
+                previousWasLoop = true
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
     private static func buildRuleFSM(_ grammar: GrammarStorage, ruleID: Int32, makeRepeatRule: RegexFSMBuilder.RepeatRuleFactory?) throws(GrammarError) -> FSMWithStartEnd {
         let rule = grammar.rule(ruleID)
         if let pairs = referencePairs(grammar.expr(rule.bodyExprID), grammar) { return pairs }
@@ -140,7 +162,7 @@ struct GrammarFSMBuilder {
         try builder.build(expr, grammar, from: start, ends: &ends)
         var result = FSMWithStartEnd(fsm: builder.finish(), start: start, ends: ends)
         if expr.kind != .tagDispatch, expr.kind != .tokenTagDispatch, expr.kind != .unordered {
-            result = result.reduced()
+            result = isLinear(expr, grammar) ? result.simplifyingEpsilon() : result.reduced()
         }
         return result
     }

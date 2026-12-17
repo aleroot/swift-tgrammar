@@ -59,6 +59,30 @@ struct GrammarCompilerTests {
         }
     }
 
+    @Test func batchedMasksMatchReplayAcrossRuleBoundaries() throws {
+        let keys = (0 ..< 37).map { "field_\($0)" }
+        let rules = keys.enumerated().map { index, key in
+            #"field\#(index) ::= [ ]* "\#(key)" [ ]* ":" [ ]* value"#
+        }
+        let choices = keys.indices.map { "field\($0)" }.joined(separator: " | ")
+        let grammar = try Grammar(ebnf: (["root ::= " + choices, #"value ::= "yes" | "no""#] + rules).joined(separator: "\n"))
+        let tokens = keys + [" ", ":", " : ", "yes", "no", " : yes", ":no", "!", "1", "17"]
+        let info = try TokenizerInfo(encodedVocab: tokens)
+        let parallel = try GrammarCompiler(tokenizerInfo: info, maxThreads: 4).compile(grammar)
+        let serial = try GrammarCompiler(tokenizerInfo: info, maxThreads: 1).compile(grammar)
+        #expect(parallel.masks == serial.masks)
+        for prefix in ["", " field_", "field_3", "field_36 ", "field_36 : "] {
+            var matcher = GrammarMatcher(parallel, terminateWithoutStopToken: true)
+            if !prefix.isEmpty { try #require(matcher.acceptString(prefix) == true) }
+            var mask = TokenBitmask(vocabSize: tokens.count)
+            matcher.fillNextTokenBitmask(&mask)
+            for index in tokens.indices {
+                var replay = matcher
+                #expect(mask[index] == replay.acceptToken(Int32(index)))
+            }
+        }
+    }
+
     /// `test_grammar_compiler_cache_*` run on Llama 3.1 upstream; the first cached vocabulary
     /// stands in since the assertions do not depend on the vocabulary.
     static let anyVocabulary = Array(LocalTokenizers.available([.llama31, .llama3, .llama2, .qwen3]).prefix(1))

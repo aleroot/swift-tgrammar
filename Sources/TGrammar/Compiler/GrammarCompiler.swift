@@ -312,11 +312,11 @@ public final class GrammarCompiler: Sendable {
         let sharedMaskCache = maskCache
         let sharedKeySet = sharedKeys
 
-        // Masks are interned as they arrive, so equal token sets are held once while the
-        // remaining jobs run (the final grammar interns again, after the last edits).
-        let results = Mutex<(masks: [ParserStateCacheKey: AdaptiveTokenMask], interner: MaskStorageInterner)>((consume repeatMasks, MaskStorageInterner()))
+        // Publish batches so workers do not contend for the result lock on every state.
+        repeatMasks.reserveCapacity(repeatMasks.count + jobs.count)
+        let results = Mutex(consume repeatMasks)
         // Each worker reuses one computer (its parser and buffers) across its jobs.
-        let compute: @Sendable (inout TokenMaskComputer?, Int) -> Void = { computer, index in
+        let compute: @Sendable (inout TokenMaskComputer?, Int) -> AdaptiveTokenMask = { computer, index in
             let job = jobs[index]
             if computer == nil {
                 computer = TokenMaskComputer(grammar: grammar, initialState: job.state, tagDispatchSecondSlicing: secondSlicing, tokenizerInfo: self.tokenizerInfo,
@@ -324,37 +324,44 @@ public final class GrammarCompiler: Sendable {
             } else {
                 computer!.reset(initialState: job.state)
             }
-            var mask = computer!.adaptiveTokenMask(isRootRule: job.isRoot)
-            mask.compact()
-            results.withLock { results in
-                results.interner.intern(&mask)
-                results.masks[ParserStateCacheKey(job.state)] = mask
-            }
+            return computer!.adaptiveTokenMask(isRootRule: job.isRoot)
         }
-        var serialComputer: TokenMaskComputer? = nil
         for round in [firstRound, secondRound] where !round.isEmpty {
-            if maxThreads > 1, round.count > 1 {
-                let workers = min(maxThreads, round.count)
-                let nextJob = Mutex(0)
-                DispatchQueue.concurrentPerform(iterations: workers) { _ in
-                    var computer: TokenMaskComputer? = nil
-                    while let index = nextJob.withLock({ next -> Int? in
-                        guard next < round.count else { return nil }
-                        defer { next += 1 }
-                        return round[next]
-                    }) {
-                        compute(&computer, index)
+            let workers = min(maxThreads, round.count)
+            let batchSize = min(16, max(1, round.count / workers / 4))
+            let nextJob = Mutex(0)
+            let work: @Sendable (Int) -> Void = { _ in
+                var computer: TokenMaskComputer?
+                var interner = MaskStorageInterner()
+                var batch: [AdaptiveTokenMask] = []
+                while true {
+                    let range = nextJob.withLock { next in
+                        let start = next
+                        next = min(round.count, start + batchSize)
+                        return start ..< next
+                    }
+                    guard !range.isEmpty else { break }
+                    batch.removeAll(keepingCapacity: true)
+                    for position in range {
+                        var mask = compute(&computer, round[position])
+                        mask.compact()
+                        interner.intern(&mask)
+                        batch.append(mask)
+                    }
+                    results.withLock { masks in
+                        for (offset, position) in range.enumerated() {
+                            masks[ParserStateCacheKey(jobs[round[position]].state)] = batch[offset]
+                        }
                     }
                 }
-            } else {
-                for index in round { compute(&serialComputer, index) }
             }
+            if workers == 1 { work(0) }
+            else { DispatchQueue.concurrentPerform(iterations: workers, execute: work) }
         }
 
-        // Take the dictionary out of the lock, so editing it below does not copy every mask.
-        let masks = results.withLock { results in
-            defer { results = ([:], MaskStorageInterner()) }
-            return results.masks
+        let masks = results.withLock { masks in
+            defer { masks = [:] }
+            return masks
         }
         return CompiledGrammar(grammar: grammar, tokenizerInfo: tokenizerInfo, masks: masks)
     }

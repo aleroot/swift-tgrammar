@@ -635,14 +635,14 @@ struct FSMWithStartEnd: FSMWithStartEndProtocol, Sendable {
 /// Packs automata one after another into a single ``CompactFSM`` (each row sorted, as
 /// ``FSM/compacted()`` does), without an intermediate row-per-state ``FSM``. A grammar's
 /// complete automaton is built this way, one rule at a time.
-struct CompactFSMAppender {
+struct CompactFSMAppender: ~Copyable {
     private var offsets: [Int32] = [0]
     private var edges: [FSMEdge] = []
     private var auxData: [Int32] = []
 
     /// Appends `fsm` and returns the fragment it became: renumbered start and ends plus the
     /// number of states and edges it contributed.
-    mutating func append(_ fsm: FSMWithStartEnd) -> (start: Int32, ends: [Int32], edgeCount: Int, nodeCount: Int) {
+    mutating func append(_ fsm: borrowing FSMWithStartEnd) -> (start: Int32, ends: [Int32], edgeCount: Int, nodeCount: Int) {
         let stateOffset = Int32(offsets.count &- 1)
         let auxOffset = Int32(auxData.count)
         auxData.append(contentsOf: fsm.fsm.auxData)
@@ -659,7 +659,7 @@ struct CompactFSMAppender {
         return (fsm.start &+ stateOffset, fsm.ends.map { $0 &+ stateOffset }, edges.count &- firstEdge, fsm.stateCount)
     }
 
-    func finish() -> CompactFSM { CompactFSM(offsets: offsets, edges: edges, auxData: auxData) }
+    consuming func finish() -> CompactFSM { CompactFSM(offsets: offsets, edges: edges, auxData: auxData) }
 }
 
 /// Breadth-first reachability over the fragments of one ``CompactFSM`` with reusable storage:

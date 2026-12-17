@@ -152,7 +152,11 @@ struct GrammarFSMHasher {
         var rowsSorted = true
         for state in 0 ..< Int32(stateCount) where rowsSorted {
             let row = completeFSM.edges(of: state)
-            rowsSorted = zip(row, row.dropFirst()).allSatisfy { !($1 < $0) }
+            guard row.count > 1 else { continue }
+            for index in (row.startIndex + 1) ..< row.endIndex where row[index] < row[index - 1] {
+                rowsSorted = false
+                break
+            }
         }
         sortedEdges = rowsSorted ? nil : (0 ..< Int32(stateCount)).map { completeFSM.edges(of: $0).sorted() }
     }
