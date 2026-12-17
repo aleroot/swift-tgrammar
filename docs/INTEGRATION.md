@@ -36,7 +36,10 @@ let info = try TokenizerInfo(
 )
 ```
 
-Or read `tokenizer.json` directly with `TokenizerInfo(tokenizerJSON:vocabSize:stopTokenIDs:)`.
+To read a local `tokenizer.json`, use `TokenizerInfo(directory:stopTokenIDs:)` with its parent directory.
+If the model's logits have a different width from the tokenizer vocabulary, pass the file data
+and explicit width to `TokenizerInfo(tokenizerJSON:vocabSize:stopTokenIDs:)`.
+
 The wrapper forwards an existential safely; `extension Tokenizer: TokenizerVocabulary` is invalid
 Swift because `Tokenizer` is itself a protocol. A concrete class can adopt the protocol instead.
 

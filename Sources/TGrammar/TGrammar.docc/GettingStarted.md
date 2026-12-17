@@ -19,7 +19,7 @@ of the model's logits. Read it from the model's `tokenizer.json`:
 
 ```swift
 let info = try TokenizerInfo(
-    tokenizerJSON: try Data(contentsOf: modelDirectory.appending(component: "tokenizer.json")),
+    directory: modelDirectory,
     stopTokenIDs: [151645]   // the tokens your generation loop stops on
 )
 ```

@@ -256,6 +256,34 @@ struct TokenizerInfoTests {
         }
     }
 
+    @Test func buildFromTokenizerDirectory() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(component: "tokenizer.json")
+        let json = #"{"model":{"vocab":{"hello":0,"world":1}},"added_tokens":[{"id":2,"content":"</s>"}]}"#
+        try document(json).write(to: file)
+
+        let info = try TokenizerInfo(directory: directory)
+        #expect(info.tokenID(for: "hello") == 0)
+        #expect(info.vocabSize == 3)
+        #expect(info.stopTokenIDs == [2])
+        #expect(try TokenizerInfo(directory: directory, stopTokenIDs: [1]).stopTokenIDs == [1])
+        #expect(throws: TokenizerInfoError.emptyStopTokenIDs) {
+            try TokenizerInfo(directory: directory, stopTokenIDs: [])
+        }
+    }
+
+    @Test func tokenizerDirectoryPreservesReadAndParseErrors() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(throws: CocoaError.self) { try TokenizerInfo(directory: directory) }
+
+        try document("{").write(to: directory.appending(component: "tokenizer.json"))
+        #expect(throws: TokenizerInfoError.self) { try TokenizerInfo(directory: directory) }
+    }
+
     @Test func buildFromTokenizerJSON() throws {
         let json = #"""
             {

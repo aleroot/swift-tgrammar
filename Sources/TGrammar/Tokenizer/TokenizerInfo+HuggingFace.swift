@@ -38,6 +38,19 @@ extension TokenizerInfo {
         return document.detectedMetadata
     }
 
+    /// Reads the vocabulary from a Hugging Face tokenizer directory.
+    ///
+    /// - Parameters:
+    ///   - directory: The local directory containing `tokenizer.json`.
+    ///   - stopTokenIDs: Explicit stop tokens. When omitted, the vocabulary is checked
+    ///     against ``detectedStopTokens``.
+    /// - Throws: The underlying file read error or a ``TokenizerInfoError`` from parsing
+    ///   the document or validating the stop tokens.
+    public convenience init(directory: URL, stopTokenIDs: [Int32]? = nil) throws {
+        let data = try Data(contentsOf: directory.appending(component: "tokenizer.json"), options: .alwaysMapped)
+        try self.init(tokenizerJSON: data, stopTokenIDs: stopTokenIDs)
+    }
+
     /// Builds the tokenizer info from a Hugging Face `tokenizer.json` document.
     ///
     /// The vocabulary is read from `model.vocab` plus `added_tokens`, indexed by id. The encoding
