@@ -84,7 +84,8 @@ struct GrammarMatcherBoundedStringTests {
 
     @Test(arguments: [false, true])
     func xmlLengthBoundsKeepAmbiguousPaddingAndClosingTags(_ dynamic: Bool) throws {
-        let pieces = ["a", "ab", "abc", "abcd", "中", "中a", "a\n", "a</", "a\n</parameter>", "abc</parameter>", "</parameter>", "a<x"]
+        let pieces = ["a", "ab", "abc", "abcd", "中", "中a", "a\n", "a</", "a\n</parameter>", "abc</parameter>", "</parameter>", "a<x",
+                      " abc", " abcd", "\n中", " 中a", "  abc"]
         let tokenizer = try TokenizerInfo(encodedVocab: pieces)
         let compiler = GrammarCompiler(tokenizerInfo: tokenizer, dynamicCompilation: dynamic)
         let tool = ToolDeclaration.function(.init(name: "probe", parameters: .object(properties: [
@@ -102,6 +103,28 @@ struct GrammarMatcherBoundedStringTests {
         var counted = false
         compiled.maskTable.forEachMask { if $0.hasRepeatInterior { counted = true } }
         #expect(counted)
+    }
+
+    @Test(arguments: [false, true])
+    func rawMinimumLengthUsesOneCounterPastTheExpansionThreshold(_ dynamic: Bool) throws {
+        let vocab = ["a", "中", "a!", "中!", "aa!", "!", "ab", " aa", " a!"]
+        let tokenizer = try TokenizerInfo(encodedVocab: vocab)
+        let compiler = GrammarCompiler(tokenizerInfo: tokenizer, dynamicCompilation: dynamic)
+        let grammar = #"""
+        root ::= "<" [ ]* text "!"
+        text ::= [\0-\U0010ffff]{256,}
+        """#
+        let compiled = try compiler.compile(ebnf: grammar)
+        let prefix = "<" + String(repeating: "a", count: 255)
+        for text in [prefix, prefix + "中", prefix + "中!"] {
+            try Self.expectMaskMatchesReplay(compiled, after: text)
+        }
+        var matcher = try Self.matcher(after: prefix, compiled)
+        #expect(matcher.acceptString("!") == true)
+        #expect(!matcher.isCompleted)
+        #expect(matcher.acceptString("!") == true)
+        #expect(matcher.isCompleted)
+        #expect(compiled.grammar.ruleCount < 10)
     }
 
     @Test func boundedWildcardChecksEachCallerForExits() throws {

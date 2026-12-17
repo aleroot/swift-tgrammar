@@ -39,8 +39,16 @@ struct RepetitionRangeExpander {
             let body = source.expr(rule.bodyExprID)
             // A standalone repeat can use one counter without moving any adjacent
             // transitions. This avoids unrolling every character of a bounded field.
-            if containsRepeat(body), hasCharBudgetRules || hasLazyRules || source.boundedWildcardBody(ruleID) == nil {
-                rewriter.builder.updateRuleBody(ruleID, visit(body))
+            if containsRepeat(body) {
+                if !hasCharBudgetRules, !hasLazyRules, let item = source.wildcardRepeat(ruleID) {
+                    if item[2] == -1 {
+                        let edge = rewriter.builder.addRepeat(ruleID: item[0], min: item[1], max: .max)
+                        let sequence = rewriter.builder.addSequence([edge])
+                        rewriter.builder.updateRuleBody(ruleID, rewriter.builder.addChoices([sequence]))
+                    }
+                } else {
+                    rewriter.builder.updateRuleBody(ruleID, visit(body))
+                }
             }
             if rule.lookaheadAssertionID != -1 {
                 let lookahead = source.expr(rule.lookaheadAssertionID)
@@ -300,8 +308,8 @@ struct RepetitionRangeExpander {
 }
 
 extension GrammarStorage {
-    /// The character rule of a normalized, length-bounded raw string.
-    func boundedWildcardBody(_ ruleID: Int32) -> Int32? {
+    /// The repeated element of a normalized, length-bounded raw string.
+    func wildcardRepeat(_ ruleID: Int32) -> GrammarExpr? {
         func singleElement(_ id: Int32) -> GrammarExpr? {
             let body = expr(rule(id).bodyExprID)
             guard body.kind == .choices, body.count == 1 else { return nil }
@@ -309,13 +317,14 @@ extension GrammarStorage {
             guard sequence.kind == .sequence, sequence.count == 1 else { return nil }
             return expr(sequence[0])
         }
-        guard ruleID != rootRuleID, let item = singleElement(ruleID), item.kind == .repeat, item[2] > 0,
+        guard ruleID != rootRuleID, let item = singleElement(ruleID), item.kind == .repeat,
+              item[2] > 0 || item[1] > RepetitionRangeExpander.unzipThreshold,
               let character = singleElement(item[0]), character.kind == .characterClass,
               character.elementsEqual([0, 0, 0x10FFFF]) else { return nil }
         let characterRule = rule(item[0])
         guard characterRule.lookaheadAssertionID == -1, characterRule.maxTokens < 0, characterRule.maxChars < 0,
               characterRule.captureName.isEmpty, !characterRule.isLazy, characterRule.temperature == nil,
               suffixStopInfo(for: item[0]) == nil else { return nil }
-        return item[0]
+        return item
     }
 }

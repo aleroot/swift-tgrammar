@@ -357,6 +357,16 @@ final class LazyMaskSource: Sendable {
     /// The mask of slot `slot`, as eager compilation computes it.
     func mask(at slot: Int) -> AdaptiveTokenMask {
         let state = states[slot]
+        let key = ParserStateCacheKey(state)
+        let bodies = repetitionBodies.withLock { known in
+            if let known { return known }
+            let computed = CompiledGrammar.repetitionBodiesIfAny(grammar.storage)
+            known = .some(computed)
+            return computed
+        }
+        if let repetitionBodies = bodies, CompiledGrammar.needsRepeatInterior(key, grammar.storage, repetitionBodies) {
+            return CompiledGrammar.repeatMask(key, grammar.storage, tokenizerInfo, repetitionBodies, maxThreads: maxThreads)
+        }
         var computer: TokenMaskComputer
         if let idle = computers.withLock({ $0.popLast() }) {
             computer = idle
@@ -374,17 +384,6 @@ final class LazyMaskSource: Sendable {
         var mask = computer.adaptiveTokenMask(isRootRule: state.ruleID == grammar.storage.rootRuleID)
         computers.withLock { if $0.count < 2 { $0.append(computer) } }
         mask.compact()
-        let key = ParserStateCacheKey(state)
-        let bodies = repetitionBodies.withLock { known in
-            if let known { return known }
-            let computed = CompiledGrammar.repetitionBodiesIfAny(grammar.storage)
-            known = .some(computed)
-            return computed
-        }
-        if let repetitionBodies = bodies, CompiledGrammar.needsRepeatInterior(key, grammar.storage, repetitionBodies) {
-            CompiledGrammar.populateRepeatInterior(key, &mask, grammar.storage, tokenizerInfo, repetitionBodies, maxThreads: maxThreads)
-            mask.compact()
-        }
         return mask
     }
 }
@@ -523,6 +522,9 @@ extension CompiledGrammar {
     /// upper bound of those references.
     struct RepetitionFollowBytes: Sendable {
         var ambiguous = ByteSet()
+        // An unbounded wildcard can consume a valid token even when it contains
+        // a possible delimiter. Only a failed transition needs caller replay.
+        var unbounded = true
         var underAll = ByteSet.all
         var underAny = ByteSet()
         var maxUpper: Int32 = 0
@@ -584,7 +586,7 @@ extension CompiledGrammar {
         for ruleID in 0 ..< Int32(ruleCount) {
             // The matcher bypasses the fast path when character budgets are enforced.
             if grammar.rule(ruleID).maxChars >= 0 { return Array(repeating: nil, count: ruleCount) }
-            wildcard[Int(ruleID)] = grammar.boundedWildcardBody(ruleID)
+            wildcard[Int(ruleID)] = grammar.wildcardRepeat(ruleID)?[0]
             firstBytes[Int(ruleID)] = plainCharacterClassFirstBytes(grammar, ruleID: ruleID)
         }
 
@@ -620,6 +622,7 @@ extension CompiledGrammar {
                     if let nested = wildcard[bodyRuleID] { disqualified[Int(nested)] = true }
                     guard let bodyFirstBytes = firstBytes[bodyRuleID] else { continue }
                     referenced[bodyRuleID] = true
+                    if info.upper != .max { follow[bodyRuleID].unbounded = false }
                     if fsm.isEndState(edge.target) {
                         if wildcard[Int(ruleID)] == info.ruleID {
                             follow[bodyRuleID].underAll = ByteSet()
@@ -667,8 +670,8 @@ extension CompiledGrammar {
     private struct RepetitionClassification: Sendable {
         var budget: [(repetitions: Int32, index: Int32)] = []
         var exits: [(repetitions: Int32, index: Int32)] = []
-        /// Rejected and exit indices.
-        var decided: [Int32] = []
+        /// Only tokens that may cross a boundary need parser replay.
+        var uncertain: [Int32] = []
     }
 
     /// Classifies the sorted tokens in `range`. Sorted neighbours share prefixes, so the walk
@@ -695,13 +698,15 @@ extension CompiledGrammar {
                 var position = depth
                 while position < token.count {
                     let byte = token[position]
-                    if repetitions > 0, state == fsm.start, follow.ambiguous.contains(byte) {
+                    if !follow.unbounded, repetitions > 0, state == fsm.start, follow.ambiguous.contains(byte) {
                         outcome = .undecided
                         break
                     }
                     let next = nextState(fsm.fsm, from: state, byte: byte)
                     if next == -1 {
-                        if state != fsm.start || repetitions == 0 || !follow.underAny.contains(byte) {
+                        if follow.unbounded, !follow.ambiguous.isEmpty, repetitions > 0 {
+                            outcome = .undecided
+                        } else if state != fsm.start || repetitions == 0 || !follow.underAny.contains(byte) {
                             outcome = .rejected
                         } else if position + 1 == token.count, follow.underAll.contains(byte) {
                             outcome = .exit(repetitions)
@@ -729,11 +734,9 @@ extension CompiledGrammar {
                 }
                 switch outcome.unsafelyUnwrapped {
                 case let .budget(count): result.budget.append((count, Int32(index)))
-                case let .exit(count):
-                    result.exits.append((count, Int32(index)))
-                    result.decided.append(Int32(index))
-                case .rejected: result.decided.append(Int32(index))
-                case .undecided: break
+                case let .exit(count): result.exits.append((count, Int32(index)))
+                case .rejected: break
+                case .undecided: result.uncertain.append(Int32(index))
                 }
             }
         }
@@ -757,7 +760,7 @@ extension CompiledGrammar {
             let part = part.unsafelyUnwrapped
             result.budget += part.budget
             result.exits += part.exits
-            result.decided += part.decided
+            result.uncertain += part.uncertain
         }
         return result
     }
@@ -766,13 +769,8 @@ extension CompiledGrammar {
     static func populateRepeatInteriorBitsets(_ grammar: GrammarStorage, _ tokenizerInfo: TokenizerInfo, _ masks: inout [ParserStateCacheKey: AdaptiveTokenMask],
                                               maxThreads: Int = ProcessorCount.active) {
         guard let bodies = repetitionBodiesIfAny(grammar) else { return }
-        // Masks arrive fresh (computed, or deserialized without repetition data), so only those
-        // that get repetition data are touched; each is moved out of the dictionary first so
-        // that editing it copies nothing.
         for key in Array(masks.keys) where needsRepeatInterior(key, grammar, bodies) {
-            var mask = masks.removeValue(forKey: key).unsafelyUnwrapped
-            populateRepeatInterior(key, &mask, grammar, tokenizerInfo, bodies, maxThreads: maxThreads)
-            masks[key] = mask
+            masks[key] = repeatMask(key, grammar, tokenizerInfo, bodies, maxThreads: maxThreads)
         }
     }
 
@@ -789,82 +787,51 @@ extension CompiledGrammar {
         return key.elementID == grammar.perRuleFSMs[Int(key.ruleID)].unsafelyUnwrapped.fsm.start
     }
 
-    /// Computes the counted-repetition fast-path data of one mask (see ``needsRepeatInterior``).
-    static func populateRepeatInterior(_ key: ParserStateCacheKey, _ mask: inout AdaptiveTokenMask, _ grammar: GrammarStorage,
-                                       _ tokenizerInfo: TokenizerInfo, _ bodies: [RepetitionFollowBytes?], maxThreads: Int) {
+    /// Classification covers the full vocabulary. No separate parser walk is needed.
+    static func repeatMask(_ key: ParserStateCacheKey, _ grammar: GrammarStorage, _ tokenizerInfo: TokenizerInfo,
+                           _ bodies: [RepetitionFollowBytes?], maxThreads: Int) -> AdaptiveTokenMask {
         let follow = bodies[Int(key.ruleID)].unsafelyUnwrapped
         let fsm = grammar.perRuleFSMs[Int(key.ruleID)].unsafelyUnwrapped.fsm
         let sortedTokens = tokenizerInfo.sortedTokens
         let sortedIDs = tokenizerInfo.sortedTokenIDs
-        mask.repeatInteriorCharCounts.removeAll()
-        mask.repeatInteriorBitsets.removeAll()
-        mask.repeatInteriorTokens.removeAll()
-        mask.repeatExitTokens.removeAll()
-        do {
-            let classification = classifyRepetitionTokens(fsm, follow, sortedTokens, maxThreads: maxThreads)
-            let budget = classification.budget
-            for (count, index) in classification.exits { mask.repeatExitTokens.append((count, sortedIDs[Int(index)])) }
-            if budget.isEmpty, mask.repeatExitTokens.isEmpty { return }
+        let classification = classifyRepetitionTokens(fsm, follow, sortedTokens, maxThreads: maxThreads)
+        var mask = AdaptiveTokenMask(vocabSize: tokenizerInfo.vocabSize, sortedTokenIDs: sortedIDs,
+                                     accepted: [], uncertain: classification.uncertain)
+        let budget = classification.budget
+        for (count, index) in classification.exits { mask.repeatExitTokens.append((count, sortedIDs[Int(index)])) }
+        if budget.isEmpty { return mask }
 
-            // Group the budget tokens by count with a stable counting sort (a token consumes at
-            // most one repetition per byte, so counts stay small).
-            let maxCount = Int(budget.lazy.map(\.repetitions).max() ?? 0)
-            var groupStarts = [Int](repeating: 0, count: maxCount + 2)
-            for entry in budget { groupStarts[Int(entry.repetitions) + 1] += 1 }
-            for count in 0 ... maxCount { groupStarts[count + 1] += groupStarts[count] }
-            var grouped = [Int32](repeating: 0, count: budget.count)
-            var cursors = groupStarts
-            for entry in budget {
-                grouped[cursors[Int(entry.repetitions)]] = entry.index
-                cursors[Int(entry.repetitions)] += 1
-            }
-
-            // Before a count's tokens join, fewer than `threshold` are pending, so every gap
-            // between checkpoints (and the tail) lists fewer than `threshold` tokens.
-            let threshold = AdaptiveTokenMask.repeatCheckpointTokens(vocabSize: tokenizerInfo.vocabSize)
-            var cumulative = TokenBitmask(vocabSize: tokenizerInfo.vocabSize)
-            var pending = 0
-            for count in 0 ... maxCount where groupStarts[count] < groupStarts[count + 1] {
-                let group = grouped[groupStarts[count] ..< groupStarts[count + 1]]
-                for index in group { cumulative[sortedIDs[Int(index)]] = true }
-                if pending + group.count >= threshold {
-                    mask.repeatInteriorCharCounts.append(Int32(count))
-                    mask.repeatInteriorBitsets.append(cumulative)
-                    pending = 0
-                } else {
-                    for index in group { mask.repeatInteriorTokens.append((Int32(count), sortedIDs[Int(index)])) }
-                    pending += group.count
-                }
-            }
-            // Both lists are in index order.
-            var decided = classification.decided
-            SortedIntSet.formUnion(&decided, budget.map(\.index))
-
-
-            // Take the decided tokens out of every static class. A rejected-list mask would
-            // accept them implicitly, so it becomes an accepted bitset first.
-            switch mask.storeType {
-            case .rejected:
-                var notAccepted = mask.rejectedIndices
-                SortedIntSet.formUnion(&notAccepted, mask.uncertainIndices.array)
-                SortedIntSet.formUnion(&notAccepted, decided)
-                var bitset = TokenBitmask(vocabSize: tokenizerInfo.vocabSize)
-                var cursor = 0
-                for index in 0 ..< Int32(sortedTokens.count) {
-                    while cursor < notAccepted.count, notAccepted[cursor] < index { cursor += 1 }
-                    if cursor == notAccepted.count || notAccepted[cursor] != index { bitset[sortedIDs[Int(index)]] = true }
-                }
-                mask.acceptedBitset = bitset
-                mask.rejectedIndices.removeAll()
-                mask.storeType = .acceptedBitset
-            case .acceptedBitset:
-                for index in decided { mask.acceptedBitset[sortedIDs[Int(index)]] = false }
-            case .accepted:
-                SortedIntSet.subtract(&mask.acceptedIndices, decided)
-            }
-            var uncertain = mask.uncertainIndices.array
-            SortedIntSet.subtract(&uncertain, decided)
-            mask.uncertainIndices = IndexRuns(uncertain)
+        // Group the budget tokens by count with a stable counting sort (a token consumes at
+        // most one repetition per byte, so counts stay small).
+        let maxCount = Int(budget.lazy.map(\.repetitions).max() ?? 0)
+        var groupStarts = [Int](repeating: 0, count: maxCount + 2)
+        for entry in budget { groupStarts[Int(entry.repetitions) + 1] += 1 }
+        for count in 0 ... maxCount { groupStarts[count + 1] += groupStarts[count] }
+        var grouped = [Int32](repeating: 0, count: budget.count)
+        var cursors = groupStarts
+        for entry in budget {
+            grouped[cursors[Int(entry.repetitions)]] = entry.index
+            cursors[Int(entry.repetitions)] += 1
         }
+
+        // Before a count's tokens join, fewer than `threshold` are pending, so every gap
+        // between checkpoints (and the tail) lists fewer than `threshold` tokens.
+        let threshold = AdaptiveTokenMask.repeatCheckpointTokens(vocabSize: tokenizerInfo.vocabSize)
+        var cumulative = TokenBitmask(vocabSize: tokenizerInfo.vocabSize)
+        var pending = 0
+        for count in 0 ... maxCount where groupStarts[count] < groupStarts[count + 1] {
+            let group = grouped[groupStarts[count] ..< groupStarts[count + 1]]
+            for index in group { cumulative[sortedIDs[Int(index)]] = true }
+            if pending + group.count >= threshold {
+                mask.repeatInteriorCharCounts.append(Int32(count))
+                mask.repeatInteriorBitsets.append(cumulative)
+                pending = 0
+            } else {
+                for index in group { mask.repeatInteriorTokens.append((Int32(count), sortedIDs[Int(index)])) }
+                pending += group.count
+            }
+        }
+        mask.compact()
+        return mask
     }
 }

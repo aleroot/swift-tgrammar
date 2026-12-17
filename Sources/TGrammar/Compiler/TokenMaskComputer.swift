@@ -339,6 +339,24 @@ struct TokenMaskComputer {
         return SortedIntSet.complement(count: Int32(tokenizerInfo.sortedTokens.count), excluding: tokenExcluded)
     }
 
+    /// XML padding can loop once and pass the rest of the token to a bounded
+    /// raw string. The byte count is a conservative upper bound on code points.
+    private func paddedWildcard() -> (padding: ByteSet, limit: Int)? {
+        let edges = initialFSM.fsm.edges(of: initialState.elementID)
+        var padding = ByteSet()
+        for edge in edges where edge.isCharRange && edge.target == initialState.elementID && edge.max < 128 {
+            padding.insert(range: edge.min ... edge.max)
+        }
+        guard !padding.isEmpty else { return nil }
+        for edge in edges where edge.isRuleRef {
+            guard grammar.wildcardRepeat(edge.ruleID) != nil,
+                  let field = grammar.perRuleFSMs[Int(edge.ruleID)]?.fsm,
+                  let first = field.fsm.edges(of: field.start).first, first.isRepeatRef else { continue }
+            return (padding, Int(field.fsm.repeatInfo(at: first.auxIndex).upper))
+        }
+        return nil
+    }
+
     /// Whether the self-loop fast path applies, and the bytes that stay on the initial state.
     private func speculativeCalculation() -> (applies: Bool, mask: ByteSet) {
         let rule = grammar.rule(initialRuleID)
@@ -435,6 +453,7 @@ struct TokenMaskComputer {
         var lastRejectedRange: Int32 = 0
         let isExactLookahead = grammar.rule(initialRuleID).isExactLookahead
         let isTagDispatch = grammar.kind(of: grammar.rule(initialRuleID).bodyExprID) == .tagDispatch
+        let wildcard = speculative && !isTagDispatch ? paddedWildcard() : nil
         let definiteAccepted: TokenBitmask? = isTagDispatch ? tagDispatchSecondSlicing.bitset(for: initialRuleID) : nil
 
         var previousIndex: Int = -1
@@ -469,6 +488,11 @@ struct TokenMaskComputer {
                             continue
                         }
                     } else {
+                        if let wildcard, token.count > 1, token.count - 1 <= wildcard.limit,
+                           wildcard.padding.contains(token[0]), String(validating: token, as: UTF8.self) != nil {
+                            acceptedOut.append(i)
+                            continue
+                        }
                         var allAccepted = true
                         for byte in token where byte >= 0x80 || !speculativeMask.contains(byte) {
                             allAccepted = false

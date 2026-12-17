@@ -239,13 +239,12 @@ public final class GrammarCompiler: Sendable {
                 collected.append((state, ruleID == storage.rootRuleID))
             }
         }
-        let jobs = collected
 
         if isDynamicCompilationEnabled {
             // Tag-dispatch data, automaton hashes and the sharing plan are computed with the first
             // mask: compilation itself only prepares the grammar. Masks are shared the way eager
             // compilation shares them (rule-level cache, or among this grammar's rules).
-            let states = jobs.map(\.state)
+            let states = collected.map(\.state)
             let ruleLevelCache = ruleLevelCache, tokenizerInfo = tokenizerInfo, minimumSharedScan = minimumSharedScan
             let withinGrammar = sharesMasksWithinGrammar && !(grammar.parserTables?.hasCharBudgetRules ?? false)
             let source = LazyMaskSource(states: states, grammar: grammar, tokenizerInfo: tokenizerInfo, secondSlicing: secondSlicing,
@@ -263,6 +262,18 @@ public final class GrammarCompiler: Sendable {
             return CompiledGrammar(grammar: grammar, tokenizerInfo: tokenizerInfo, lazyMasks: source)
         }
 
+        // Repetition classifiers split the vocabulary among workers themselves.
+        // Keep them out of the parallel jobs that replay tokens through the parser.
+        var repeatMasks: [ParserStateCacheKey: AdaptiveTokenMask] = [:]
+        if let bodies = CompiledGrammar.repetitionBodiesIfAny(storage) {
+            collected.removeAll { job in
+                let key = ParserStateCacheKey(job.state)
+                guard CompiledGrammar.needsRepeatInterior(key, storage, bodies) else { return false }
+                repeatMasks[key] = CompiledGrammar.repeatMask(key, storage, tokenizerInfo, bodies, maxThreads: maxThreads)
+                return true
+            }
+        }
+        let jobs = collected
         secondSlicing.computeAll()
         // Canonical automaton hashes let this grammar share masks with earlier ones, and its
         // rules share masks among themselves: converters give each JSON string value a rule of
@@ -303,7 +314,7 @@ public final class GrammarCompiler: Sendable {
 
         // Masks are interned as they arrive, so equal token sets are held once while the
         // remaining jobs run (the final grammar interns again, after the last edits).
-        let results = Mutex<(masks: [ParserStateCacheKey: AdaptiveTokenMask], interner: MaskStorageInterner)>(([:], MaskStorageInterner()))
+        let results = Mutex<(masks: [ParserStateCacheKey: AdaptiveTokenMask], interner: MaskStorageInterner)>((consume repeatMasks, MaskStorageInterner()))
         // Each worker reuses one computer (its parser and buffers) across its jobs.
         let compute: @Sendable (inout TokenMaskComputer?, Int) -> Void = { computer, index in
             let job = jobs[index]
@@ -341,11 +352,10 @@ public final class GrammarCompiler: Sendable {
         }
 
         // Take the dictionary out of the lock, so editing it below does not copy every mask.
-        var masks = results.withLock { results in
+        let masks = results.withLock { results in
             defer { results = ([:], MaskStorageInterner()) }
             return results.masks
         }
-        CompiledGrammar.populateRepeatInteriorBitsets(storage, tokenizerInfo, &masks, maxThreads: maxThreads)
         return CompiledGrammar(grammar: grammar, tokenizerInfo: tokenizerInfo, masks: masks)
     }
 
