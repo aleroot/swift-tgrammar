@@ -93,7 +93,7 @@ final class StructuralTagConverter {
     private func visitUncached(_ format: StructuralFormat, context: EndContext, depth: Int) throws(GrammarError) -> Int32 {
         switch format {
         case .literal(let text): return rule("const_string", literal(text))
-        case .jsonSchema(let schema, let options): return builder.importGrammar(try JSONSchemaConverter.convert(schema, options: options))
+        case .jsonSchema(let schema, let options): return try JSONSchemaConverter.append(schema, options: options, to: &builder)
         case .grammar(let grammar): return builder.importGrammar(grammar.storage)
         case .lark(let source): return builder.importGrammar(try LarkConverter.convert(source, tokenizer: tokenizerInfo, named: [:]))
         case .regex(let pattern): return builder.importGrammar(try Grammar(regex: pattern).storage)

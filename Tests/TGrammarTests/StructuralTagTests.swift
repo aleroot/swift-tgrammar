@@ -47,6 +47,15 @@ struct StructuralTagTests {
         #expect(try accepts(format, fixture.input) == fixture.accepted)
     }
 
+    @Test func embeddedSchemasResolveReferencesWithinTheirOwnDocument() throws {
+        let first = try JSONSchema(json: ##"{"$defs":{"item":{"const":"left"}},"type":"array","items":{"$ref":"#/$defs/item"}}"##)
+        let second = try JSONSchema(json: ##"{"$defs":{"item":{"const":"right"}},"type":"array","items":{"$ref":"#/$defs/item"}}"##)
+        let format = StructuralFormat.sequence([.jsonSchema(first), .literal("|"), .jsonSchema(second)])
+        #expect(try accepts(format, #"["left"]|["right"]"#))
+        #expect(try !accepts(format, #"["left"]|["left"]"#))
+        #expect(try !accepts(format, #"["right"]|["right"]"#))
+    }
+
     @Test func constrainedToolCallingAcrossTokenBoundaries() throws {
         let tool = StructuralTag(begin: "<tool_call>", content: .jsonSchema(.object(properties: [
             .init("name", .constant("weather"), required: true),

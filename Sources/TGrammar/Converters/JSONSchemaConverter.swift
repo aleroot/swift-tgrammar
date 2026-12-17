@@ -45,6 +45,13 @@ final class JSONSchemaConverter {
     }
 
     static func convert(_ schema: JSONSchema, options: JSONSchemaOptions) throws(GrammarError) -> GrammarStorage {
+        var builder = GrammarBuilder()
+        let root = try append(schema, options: options, to: &builder)
+        return GrammarNormalizer.apply(builder.finish(rootRuleID: root))
+    }
+
+    /// Build in the enclosing grammar. Each schema has its own references and shared rules.
+    static func append(_ schema: JSONSchema, options: JSONSchemaOptions, to builder: inout GrammarBuilder) throws(GrammarError) -> Int32 {
         guard options.indent.map({ $0 >= 0 && $0 <= 256 }) ?? true else { throw .conversion("indent must be between 0 and 256") }
         guard options.maxWhitespaceCount.map({ $0 >= 0 && $0 <= Int32.max }) ?? true else { throw .conversion("maxWhitespaceCount must be a non-negative Int32") }
         guard options.excludes.allSatisfy({ !$0.isEmpty }) else { throw .conversion("JSONSchema format's excludes must be an array of non-empty strings") }
@@ -61,8 +68,9 @@ final class JSONSchemaConverter {
             }
         }
         let converter = Self(schema, options: options)
-        let root = try converter.rule(schema.value, depth: 0, hint: "root")
-        return GrammarNormalizer.apply(converter.builder.finish(rootRuleID: root))
+        swap(&converter.builder, &builder)
+        defer { swap(&converter.builder, &builder) }
+        return try converter.rule(schema.value, depth: 0, hint: "root")
     }
 
     // MARK: Expression helpers
