@@ -23,7 +23,7 @@ struct RepetitionRangeExpander {
 
     static func apply(_ grammar: GrammarStorage) -> GrammarStorage {
         var expander = RepetitionRangeExpander(
-            rewriter: GrammarRewriter(source: grammar),
+            rewriter: GrammarRewriter(source: grammar, builder: GrammarBuilder(storage: grammar)),
             hasCharBudgetRules: grammar.rules.contains { $0.maxChars >= 0 },
             hasLazyRules: grammar.rules.contains { $0.isLazy }
         )
@@ -31,18 +31,27 @@ struct RepetitionRangeExpander {
     }
 
     private mutating func run() -> GrammarStorage {
-        rewriter.declareRules()
+        // Keep unchanged rules. DeadCodeEliminator removes the replaced expressions.
         for index in 0 ..< source.ruleCount {
             let ruleID = Int32(index)
             let rule = source.rule(ruleID)
             rewriter.currentRuleName = rule.name
-            rewriter.builder.updateRuleBody(ruleID, visit(source.expr(rule.bodyExprID)))
+            let body = source.expr(rule.bodyExprID)
+            if containsRepeat(body) { rewriter.builder.updateRuleBody(ruleID, visit(body)) }
             if rule.lookaheadAssertionID != -1 {
-                rewriter.builder.updateLookaheadAssertion(ruleID, visit(source.expr(rule.lookaheadAssertionID)))
+                let lookahead = source.expr(rule.lookaheadAssertionID)
+                if containsRepeat(lookahead) { rewriter.builder.updateLookaheadAssertion(ruleID, visit(lookahead)) }
             }
-            rewriter.copyAttributes(ruleID: ruleID)
         }
         return rewriter.builder.finish(rootRuleID: source.rootRuleID)
+    }
+
+    private func containsRepeat(_ expr: GrammarExpr) -> Bool {
+        switch expr.kind {
+        case .choices: expr.data.contains { containsRepeat(source.expr($0)) }
+        case .sequence: expr.data.contains { source.kind(of: $0) == .repeat }
+        default: expr.kind == .repeat
+        }
     }
 
     private mutating func visit(_ expr: GrammarExpr) -> Int32 {

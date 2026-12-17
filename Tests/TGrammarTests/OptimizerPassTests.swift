@@ -51,6 +51,23 @@ struct OptimizerPassTests {
         #expect(compiled.grammar.storage.allowEmptyRuleIDs == [0, 1, 2, 3])
     }
 
+    @Test func repetitionExpansionKeepsUnchangedBranches() throws {
+        let grammar = try Grammar(ebnf: """
+            root ::= prefix suffix | "empty"
+            suffix ::= [0-9]{2,3} | "end"
+            prefix ::= "x"
+            """)
+        let expanded = RepetitionRangeExpander.apply(grammar.storage)
+        let prefix = try #require(grammar.rules.firstIndex { $0.name == "prefix" })
+        #expect(expanded.rules[prefix].bodyExprID == grammar.rules[prefix].bodyExprID)
+        for input in ["empty", "xend", "x12", "x123"] {
+            #expect(try Upstream.accepts(grammar, input))
+        }
+        for input in ["x", "x1", "x1234"] {
+            #expect(try !Upstream.accepts(grammar, input))
+        }
+    }
+
     @Test func passesDoNotMutateInput() throws {
         let fuserInput = try GrammarTesting.parseWithoutNormalization("root ::= \"a\" \"b\" rule1\nrule1 ::= \"c\" | \"d\"\n")
         let fuserBefore = fuserInput.description
