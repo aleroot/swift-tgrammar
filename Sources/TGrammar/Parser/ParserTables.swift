@@ -21,6 +21,7 @@ final class ParserTables: @unchecked Sendable {
         static let needsCaptureEvent = RuleFlags(rawValue: 1 << 2)
         static let isNullable = RuleFlags(rawValue: 1 << 3)
         static let isTagDispatch = RuleFlags(rawValue: 1 << 4)
+        static let hasMasks = RuleFlags(rawValue: 1 << 5)
     }
 
     // Complete automaton (CSR).
@@ -124,7 +125,6 @@ final class ParserTables: @unchecked Sendable {
             hasCharBudget = hasCharBudget || rule.maxChars >= 0
             captureTracking = captureTracking || !rule.captureName.isEmpty || (info.map { !$0.stopCaptureName.isEmpty } ?? false)
             hiddenCapture = hiddenCapture || hasHidden
-            ruleFlagBits[index] = flags.rawValue
 
             // Flags of every state of this rule's fragment (reachable from its start).
             walker.walk(from: fsm.start)
@@ -136,6 +136,7 @@ final class ParserTables: @unchecked Sendable {
                 for edge in row {
                     if edge.isCharRange || edge.isToken || edge.isExcludeToken {
                         stateFlag.insert(.scanable)
+                        flags.insert(.hasMasks)
                         if edge.isExcludeToken { stateFlag.insert(.hasExcludeToken) }
                     } else if edge.isRuleRef || edge.isEpsilon || edge.isRepeatRef {
                         stateFlag.insert(.nonTerminal)
@@ -143,6 +144,7 @@ final class ParserTables: @unchecked Sendable {
                 }
                 stateFlags[Int(state)] = stateFlag.rawValue
             }
+            ruleFlagBits[index] = flags.rawValue
         }
         // Capture events are only needed by rules that are captured or hide bytes; resolve
         // after the tracking flag is known so the test is a single bit at runtime.

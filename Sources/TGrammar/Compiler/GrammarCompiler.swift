@@ -230,6 +230,7 @@ public final class GrammarCompiler: Sendable {
         var collected: [(state: ParserState, isRoot: Bool)] = []
         var walker = ReachableStateWalker(storage.completeFSM.unsafelyUnwrapped)
         for ruleID in 0 ..< Int32(storage.ruleCount) {
+            if let tables = grammar.parserTables, !tables.ruleFlags(of: ruleID).contains(.hasMasks) { continue }
             let rule = storage.rule(ruleID)
             let fsm = storage.perRuleFSMs[Int(ruleID)].unsafelyUnwrapped.fsm
             walker.walk(from: fsm.start)
@@ -249,9 +250,9 @@ public final class GrammarCompiler: Sendable {
             let withinGrammar = sharesMasksWithinGrammar && !(grammar.parserTables?.hasCharBudgetRules ?? false)
             let source = LazyMaskSource(states: states, grammar: grammar, tokenizerInfo: tokenizerInfo, secondSlicing: secondSlicing,
                                         maxThreads: maxThreads) {
-                if let ruleLevelCache { return MaskSharing(cache: ruleLevelCache, hashes: GrammarFSMHasher.apply(storage), sharedKeys: nil) }
+                if let ruleLevelCache { return MaskSharing(cache: ruleLevelCache, hashes: GrammarFSMHasher.apply(grammar), sharedKeys: nil) }
                 guard withinGrammar, Self.rulesMayShareMasks(storage, states, tokenizerInfo, minimumSharedScan) else { return MaskSharing() }
-                let hashes = GrammarFSMHasher.apply(storage)
+                let hashes = GrammarFSMHasher.apply(grammar)
                 var seen = Set<RuleLevelCacheKey>(), repeated = Set<RuleLevelCacheKey>()
                 for state in states {
                     if let key = TokenMaskComputer.automatonKey(storage, hashes, state), !seen.insert(key).inserted { repeated.insert(key) }
@@ -269,7 +270,7 @@ public final class GrammarCompiler: Sendable {
         // such a state is computed once and adapted to every other rule's lookahead.
 
         var maskCache = ruleLevelCache ?? (sharesMasksWithinGrammar && Self.rulesMayShareMasks(storage, jobs.lazy.map(\.state), tokenizerInfo, minimumSharedScan) ? RuleLevelCache(maxBytes: nil) : nil)
-        let fsmHashes = maskCache.map { _ in GrammarFSMHasher.apply(storage) }
+        let fsmHashes = maskCache.map { _ in GrammarFSMHasher.apply(grammar) }
 
         // States whose automaton was seen in an earlier job wait for a second round, so they
         // find that job's mask in the cache instead of replaying the vocabulary in parallel.

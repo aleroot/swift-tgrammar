@@ -98,13 +98,14 @@ struct GrammarFSMHasher {
     private var readyQueue: [Int32] = []
     private var readyHead = 0
 
-    static func apply(_ grammar: GrammarStorage) -> GrammarFSMHashes {
+    static func apply(_ grammar: Grammar) -> GrammarFSMHashes {
         var hasher = GrammarFSMHasher(grammar)
         hasher.run()
         return hasher.hashes
     }
 
-    private init(_ grammar: GrammarStorage) {
+    private init(_ optimized: Grammar) {
+        let grammar = optimized.storage
         self.grammar = grammar
         completeFSM = grammar.completeFSM.unsafelyUnwrapped
         let ruleCount = grammar.ruleCount
@@ -119,6 +120,12 @@ struct GrammarFSMHasher {
         var stateVisited = [Bool](repeating: false, count: completeFSM.stateCount)
         var stack: [Int32] = []
         for index in 0 ..< ruleCount {
+            // Reference-only rules have no masks. Leave their hashes unknown so a
+            // dependent state cannot reuse a mask that needs the omitted rule.
+            if let tables = optimized.parserTables, !tables.ruleFlags(of: Int32(index)).contains(.hasMasks) {
+                visited[index] = true
+                continue
+            }
             guard let start = grammar.perRuleFSMs[index]?.fsm.start else { continue }
             stateVisited[Int(start)] = true
             stack.append(start)
@@ -172,7 +179,7 @@ struct GrammarFSMHasher {
         // The remaining rules reference something that could not be hashed. One whose start
         // state has no inward edge can still be hashed, leaving out the rule referenced there.
         var partial: [(Int32, UInt64)] = []
-        for index in 0 ..< ruleCount where hashes.ruleHashes[index] == nil {
+        for index in 0 ..< ruleCount where !visited[index] && hashes.ruleHashes[index] == nil {
             guard let fsm = grammar.perRuleFSMs[index]?.fsm, !hasInwardEdges[Int(fsm.start)] else { continue }
             if let hash = hashFSM(Int32(index), allowUnknownAtStart: true) { partial.append((Int32(index), hash)) }
         }

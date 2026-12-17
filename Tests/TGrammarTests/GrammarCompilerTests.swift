@@ -273,6 +273,9 @@ struct GrammarCompilerTests {
     /// `CROSSING_CACHE_DIFFERENT_FSM_CASES`: pairs of grammars whose rule automata must not
     /// share masks even though a weaker hash would have identified them.
     static let crossingCacheDifferentFSMCases: [(a: String, b: String, input: [Step])] = [
+        // A token can cross a reference-only choice and depend on its first branch.
+        ("root ::= \"q\" pair\npair ::= left right | right left\nleft ::= \"a\" tail\nright ::= \"x\" tail\ntail ::= \"y\"",
+         "root ::= \"q\" pair\npair ::= left right | right left\nleft ::= \"0\" tail\nright ::= \"x\" tail\ntail ::= \"y\"", [.text("q0yxy")]),
         // character-range
         ("root ::= \"(\" r \")\"\nr ::= [0-3] \"x\" | \"y\"", "root ::= \"(\" r \")\"\nr ::= [1-t] \"x\" | \"y\"", [.text("(ax)")]),
         // repeat-bounds
@@ -330,7 +333,7 @@ struct GrammarCompilerTests {
         Self.expectSameTrace(Self.maskTrace(cached, input), Self.maskTrace(fresh, input))
         // Swift addition: before the fix the hasher failed safe (no hash, so no cache reuse)
         // where upstream crashed; every rule must now get a complete hash.
-        let hashes = GrammarFSMHasher.apply(try GrammarTesting.optimize(schemaB).storage)
+        let hashes = GrammarFSMHasher.apply(try GrammarTesting.optimize(schemaB))
         #expect(hashes.ruleHashes.allSatisfy { $0 != nil } && !hashes.isPartial.contains(true))
     }
 
