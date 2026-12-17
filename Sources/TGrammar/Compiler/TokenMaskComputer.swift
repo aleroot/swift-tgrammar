@@ -396,6 +396,30 @@ struct TokenMaskComputer {
         return (applies, mask)
     }
 
+    /// Follow non-ASCII byte paths back to the same state. Each row is a byte transition
+    /// table. Missing edges and paths outside the small table fall back to the parser.
+    private func byteLoops() -> [Int] {
+        let fsm = initialFSM
+        var states = [initialState.elementID]
+        let maxRows = 16
+        var transitions = [Int](repeating: -1, count: maxRows * 256)
+        var row = 0
+        while row < states.count {
+            for edge in fsm.fsm.edges(of: states[row]) where edge.isCharRange {
+                guard edge.min >= 128 || edge.target == initialState.elementID else { continue }
+                guard edge.max <= 255 else { continue }
+                let target = states.firstIndex(of: edge.target) ?? states.count
+                guard target < maxRows else { continue }
+                if target == states.count { states.append(edge.target) }
+                for byte in Int(edge.min) ... Int(edge.max) {
+                    transitions[row * 256 + byte] = target * 256
+                }
+            }
+            row += 1
+        }
+        return transitions
+    }
+
     /// Ranges `[a, b)` of sorted indices whose first byte is in `firstBytes`, one per maximal
     /// run of bytes in the set, read from the tokenizer's first-byte bounds.
     private static func possibleTokenIntervals(_ bounds: [Int32], _ firstBytes: ByteSet) -> (intervals: [Range<Int32>], count: Int) {
@@ -454,6 +478,7 @@ struct TokenMaskComputer {
         let isExactLookahead = grammar.rule(initialRuleID).isExactLookahead
         let isTagDispatch = grammar.kind(of: grammar.rule(initialRuleID).bodyExprID) == .tagDispatch
         let wildcard = speculative && !isTagDispatch ? paddedWildcard() : nil
+        let loops = speculative && !isTagDispatch && wildcard == nil && firstBytes.count > 128 ? byteLoops() : []
         let definiteAccepted: TokenBitmask? = isTagDispatch ? tagDispatchSecondSlicing.bitset(for: initialRuleID) : nil
 
         var previousIndex: Int = -1
@@ -492,6 +517,19 @@ struct TokenMaskComputer {
                            wildcard.padding.contains(token[0]), String(validating: token, as: UTF8.self) != nil {
                             acceptedOut.append(i)
                             continue
+                        }
+                        if !loops.isEmpty {
+                            var row = 0
+                            var index = 0
+                            while index < token.count {
+                                row = loops[row + Int(token[index])]
+                                if row < 0 { break }
+                                index += 1
+                            }
+                            if row == 0 {
+                                acceptedOut.append(i)
+                                continue
+                            }
                         }
                         var allAccepted = true
                         for byte in token where byte >= 0x80 || !speculativeMask.contains(byte) {

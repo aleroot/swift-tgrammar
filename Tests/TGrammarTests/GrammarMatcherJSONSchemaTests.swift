@@ -12,6 +12,24 @@ import Testing
 
 @Suite("Grammar matcher (JSON Schema)")
 struct GrammarMatcherJSONSchemaTests {
+    @Test(arguments: [false, true])
+    func stringMaskMatchesByteReplay(dynamic: Bool) throws {
+        let tokens: [[UInt8]] = ["Aé中🌍Z", "é\\n", "é\"", "é\"x", "é\n", "é\\q"].map { Array($0.utf8) }
+            + [[0xE4], [0xE4, 0xB8], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0xC2, 0x41]]
+        let info = try TokenizerInfo(encodedVocab: tokens)
+        let compiler = GrammarCompiler(tokenizerInfo: info, dynamicCompilation: dynamic)
+        let grammar = try compiler.compile(Grammar(jsonSchema: #"{"type":"string"}"#))
+        var matcher = GrammarMatcher(grammar, terminateWithoutStopToken: true)
+        let opened = matcher.acceptString("\"")
+        try #require(opened)
+        var mask = TokenBitmask(vocabSize: info.vocabSize)
+        matcher.fillNextTokenBitmask(&mask)
+        for id in tokens.indices {
+            var replay = matcher
+            #expect(mask[Int32(id)] == replay.acceptToken(Int32(id)))
+        }
+    }
+
     /// `MainModel` with int, float, bool, untyped list, `List[str]`, `Tuple[str, int, List[str]]`,
     /// `Dict[str, int]` and `Dict[str, Dict[str, int]]` fields.
     static let mainModel = #"""
