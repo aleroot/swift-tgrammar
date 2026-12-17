@@ -37,7 +37,11 @@ struct RepetitionRangeExpander {
             let rule = source.rule(ruleID)
             rewriter.currentRuleName = rule.name
             let body = source.expr(rule.bodyExprID)
-            if containsRepeat(body) { rewriter.builder.updateRuleBody(ruleID, visit(body)) }
+            // A standalone repeat can use one counter without moving any adjacent
+            // transitions. This avoids unrolling every character of a bounded field.
+            if containsRepeat(body), hasCharBudgetRules || hasLazyRules || source.boundedWildcardBody(ruleID) == nil {
+                rewriter.builder.updateRuleBody(ruleID, visit(body))
+            }
             if rule.lookaheadAssertionID != -1 {
                 let lookahead = source.expr(rule.lookaheadAssertionID)
                 if containsRepeat(lookahead) { rewriter.builder.updateLookaheadAssertion(ruleID, visit(lookahead)) }
@@ -292,5 +296,26 @@ struct RepetitionRangeExpander {
         elements.append(rewriter.builder.addRuleRef(restRuleIDs[0]))
         let resultRuleID = rewriter.builder.addRule(hint: ruleName, bodyExprID: rewriter.builder.addChoices([rewriter.builder.addSequence(elements)]))
         return rewriter.builder.addRuleRef(resultRuleID)
+    }
+}
+
+extension GrammarStorage {
+    /// The character rule of a normalized, length-bounded raw string.
+    func boundedWildcardBody(_ ruleID: Int32) -> Int32? {
+        func singleElement(_ id: Int32) -> GrammarExpr? {
+            let body = expr(rule(id).bodyExprID)
+            guard body.kind == .choices, body.count == 1 else { return nil }
+            let sequence = expr(body[0])
+            guard sequence.kind == .sequence, sequence.count == 1 else { return nil }
+            return expr(sequence[0])
+        }
+        guard ruleID != rootRuleID, let item = singleElement(ruleID), item.kind == .repeat, item[2] > 0,
+              let character = singleElement(item[0]), character.kind == .characterClass,
+              character.elementsEqual([0, 0, 0x10FFFF]) else { return nil }
+        let characterRule = rule(item[0])
+        guard characterRule.lookaheadAssertionID == -1, characterRule.maxTokens < 0, characterRule.maxChars < 0,
+              characterRule.captureName.isEmpty, !characterRule.isLazy, characterRule.temperature == nil,
+              suffixStopInfo(for: item[0]) == nil else { return nil }
+        return item[0]
     }
 }

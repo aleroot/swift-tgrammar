@@ -82,6 +82,40 @@ struct GrammarMatcherBoundedStringTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func xmlLengthBoundsKeepAmbiguousPaddingAndClosingTags(_ dynamic: Bool) throws {
+        let pieces = ["a", "ab", "abc", "abcd", "中", "中a", "a\n", "a</", "a\n</parameter>", "abc</parameter>", "</parameter>", "a<x"]
+        let tokenizer = try TokenizerInfo(encodedVocab: pieces)
+        let compiler = GrammarCompiler(tokenizerInfo: tokenizer, dynamicCompilation: dynamic)
+        let tool = ToolDeclaration.function(.init(name: "probe", parameters: .object(properties: [
+            .init("arg", .string(minLength: 1, maxLength: 3), required: true),
+        ])))
+        let compiled = try compiler.compile(toolCalls: [tool], model: .qwen35, choice: .required,
+                                            reasoning: .disabled, parallelCalls: false, anyOrder: true)
+        let start = "<tool_call>\n<function=probe>\n<parameter=arg>"
+        for value in ["", "\n", "a", "中", "ab", "abc", "a ", "ab<", "abc\n"] {
+            try Self.expectMaskMatchesReplay(compiled, after: start + value)
+        }
+        let allowed = try Self.allowedTokenIDs(after: start + "ab", compiled)
+        #expect(allowed.contains(8))
+        #expect(!allowed.contains(1))
+        var counted = false
+        compiled.maskTable.forEachMask { if $0.hasRepeatInterior { counted = true } }
+        #expect(counted)
+    }
+
+    @Test func boundedWildcardChecksEachCallerForExits() throws {
+        let grammar = #"""
+        root ::= "a" text "!" | "b" text "?"
+        text ::= [\0-\U0010ffff]{1,2}
+        """#
+        let vocab = ["x", "xx", "xxx", "x!", "x?", "xx!", "xx?", "!", "?", "中!", "中?"]
+        let compiled = try Self.compile(TokenizerInfo(encodedVocab: vocab), ebnf: grammar)
+        for prefix in ["a", "ax", "axx", "b", "bx", "bxx"] {
+            try Self.expectMaskMatchesReplay(compiled, after: prefix)
+        }
+    }
+
     // MARK: - Bounds over the synthetic object vocabulary
 
     /// At the bound the string may close, but no token may extend it.

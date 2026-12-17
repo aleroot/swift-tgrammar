@@ -522,6 +522,7 @@ extension CompiledGrammar {
     /// Bytes that can follow a counted repetition under all / any reference, and the largest
     /// upper bound of those references.
     struct RepetitionFollowBytes: Sendable {
+        var ambiguous = ByteSet()
         var underAll = ByteSet.all
         var underAny = ByteSet()
         var maxUpper: Int32 = 0
@@ -575,14 +576,15 @@ extension CompiledGrammar {
         return firstBytes
     }
 
-    /// Rules whose start state gets the fast path: plain character-class rules every reference
-    /// to which is a repeat edge followed only by bytes no code point of the class starts with.
+    /// Character-class rules used only by counted repetitions with known continuations.
     static func countedRepetitionBodies(_ grammar: GrammarStorage) -> [RepetitionFollowBytes?] {
         let ruleCount = grammar.ruleCount
+        var wildcard = [Int32?](repeating: nil, count: ruleCount)
         var firstBytes = [ByteSet?](repeating: nil, count: ruleCount)
         for ruleID in 0 ..< Int32(ruleCount) {
             // The matcher bypasses the fast path when character budgets are enforced.
             if grammar.rule(ruleID).maxChars >= 0 { return Array(repeating: nil, count: ruleCount) }
+            wildcard[Int(ruleID)] = grammar.boundedWildcardBody(ruleID)
             firstBytes[Int(ruleID)] = plainCharacterClassFirstBytes(grammar, ruleID: ruleID)
         }
 
@@ -600,15 +602,31 @@ extension CompiledGrammar {
                 for edge in fsm.fsm.edges(of: state) {
                     if edge.isRuleRef {
                         disqualified[Int(edge.ruleID)] = true
+                        // A wildcard can consume the caller's padding and closing tag.
+                        // Replay tokens that could cross this boundary.
+                        if let body = wildcard[Int(edge.ruleID)] {
+                            let row = fsm.fsm.edges(of: edge.target)
+                            if fsm.isEndState(edge.target) || !row.allSatisfy({ $0.isCharRange }) {
+                                disqualified[Int(body)] = true
+                            } else {
+                                for next in row { follow[Int(body)].ambiguous.insert(range: next.min ... next.max) }
+                            }
+                        }
                         continue
                     }
                     guard edge.isRepeatRef else { continue }
                     let info = fsm.fsm.repeatInfo(at: edge.auxIndex)
                     let bodyRuleID = Int(info.ruleID)
+                    if let nested = wildcard[bodyRuleID] { disqualified[Int(nested)] = true }
                     guard let bodyFirstBytes = firstBytes[bodyRuleID] else { continue }
                     referenced[bodyRuleID] = true
                     if fsm.isEndState(edge.target) {
-                        disqualified[bodyRuleID] = true
+                        if wildcard[Int(ruleID)] == info.ruleID {
+                            follow[bodyRuleID].underAll = ByteSet()
+                            follow[bodyRuleID].maxUpper = max(follow[bodyRuleID].maxUpper, info.upper)
+                        } else {
+                            disqualified[bodyRuleID] = true
+                        }
                         continue
                     }
                     var bytes = ByteSet()
@@ -677,6 +695,10 @@ extension CompiledGrammar {
                 var position = depth
                 while position < token.count {
                     let byte = token[position]
+                    if repetitions > 0, state == fsm.start, follow.ambiguous.contains(byte) {
+                        outcome = .undecided
+                        break
+                    }
                     let next = nextState(fsm.fsm, from: state, byte: byte)
                     if next == -1 {
                         if state != fsm.start || repetitions == 0 || !follow.underAny.contains(byte) {
