@@ -77,7 +77,7 @@ struct TokenMarkerTests {
         #expect(tags[0].content == .sequence([
             .literal("\n<function=get_weather>\n"),
             .jsonSchema(Self.schema, options: .init(anyWhitespace: true, style: .qwenXML)),
-            .literal("\n</function>\n"),
+            .literal("</function>\n"),   // Upstream: "\n</function>\n". The template writes `<function=name>\n</function>`.
         ]))
     }
 

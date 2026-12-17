@@ -243,7 +243,9 @@ struct ToolCallBuilder {
     }
 
     private func qwen35() -> StructuralFormat {
-        let tags = functionTags(prefix: "<tool_call>\n<function=", suffix: ">\n", end: "\n</function>\n</tool_call>", style: .qwenXML)
+        // The parameter list owns the newline before `</function>`: the chat template writes a call
+        // without arguments as `<function=name>\n</function>`.
+        let tags = functionTags(prefix: "<tool_call>\n<function=", suffix: ">\n", end: "</function>\n</tool_call>", style: .qwenXML)
         let suffix = triggered(tags, trigger: "<tool_call>\n<function=", textExcludes: Self.thinkTokens)
         return assemble(reasoningPrefix(begin: "<think>", end: "</think>", excludes: Self.thinkTokens, suffix: "\n\n"), suffix)
     }

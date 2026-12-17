@@ -189,6 +189,25 @@ struct ModelToolCallTests {
         #expect(try !Self.accepts(format, "<think>reasoning</think>answer"))
     }
 
+    /// The layouts the Qwen 3.5 and Qwen 3 Coder chat templates render for their own calls.
+    @Test(arguments: [ToolCallDialect.qwen35, .qwen3Coder])
+    func qwenXMLAcceptsTemplateLayouts(_ model: ToolCallDialect) throws {
+        let clock = ToolDeclaration.function(.init(name: "clock", parameters: .object(properties: [])))
+        let read = ToolDeclaration.function(.init(name: "read", parameters: .object(properties: [
+            .init("url", .string(), required: true), .init("links", .boolean), .init("tags", .array(items: .boolean)),
+        ])))
+        let format = try StructuralFormat.toolCalls([clock, read], model: model, choice: .required, reasoning: .disabled)
+        func call(_ body: String) -> String { "<tool_call>\n<function=" + body + "</function>\n</tool_call>" }
+        #expect(try Self.accepts(format, call("clock>\n")))
+        #expect(try Self.accepts(format, call("clock>\n\n")))
+        #expect(try Self.accepts(format, call("read>\n<parameter=url>\nhttps://a.b\n</parameter>\n")))
+        #expect(try Self.accepts(format, call("read>\n<parameter=url>\nx\n</parameter>\n<parameter=links>\nTrue\n</parameter>\n")))
+        #expect(try Self.accepts(format, call("read>\n<parameter=url>\nx\n</parameter>\n<parameter=links>\nfalse\n</parameter>\n")))
+        #expect(try Self.accepts(format, call("read>\n<parameter=url>\nx\n</parameter>\n<parameter=tags>\n[true, false]\n</parameter>\n")))
+        #expect(try !Self.accepts(format, call("read>\n<parameter=url>\nx\n</parameter>\n<parameter=tags>\n[True]\n</parameter>\n")))
+        #expect(try !Self.accepts(format, call("read>\n<parameter=url>\nx\n</parameter>\n<parameter=links>\nyes\n</parameter>\n")))
+    }
+
     static let excludeTokenModels: [ToolCallDialect] = [.llama, .kimi, .deepSeekR1, .deepSeekV31, .deepSeekV32, .deepSeekV4, .deepSeekV41, .qwen3, .qwen35, .miniMax, .glm47, .cohere, .exaone]
 
     @Test(arguments: excludeTokenModels, [true, false])

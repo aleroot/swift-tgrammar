@@ -39,7 +39,7 @@ public struct ToolCallSyntax: Sendable, Hashable {
                                   nameSuffix: "\", \"arguments\": ", end: "}\n</tool_call>",
                                   trigger: "<tool_call>", reasoning: .init())
     public static let qwenXML = Self(namePrefix: "<tool_call>\n<function=", nameSuffix: ">\n",
-                                    end: "\n</function>\n</tool_call>", trigger: "<tool_call>\n<function=",
+                                    end: "</function>\n</tool_call>", trigger: "<tool_call>\n<function=",
                                     parameterStyle: .qwenXML, reasoning: .init())
     public static let llama = Self(namePrefix: "{\"name\": \"", nameSuffix: "\", \"parameters\": ",
                                   end: "}", trigger: "{\"name\": ")

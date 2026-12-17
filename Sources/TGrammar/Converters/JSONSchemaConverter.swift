@@ -189,6 +189,10 @@ final class JSONSchemaConverter {
         }
     }
 
+    /// Qwen templates write a scalar parameter with Jinja's `string` filter, so Python spellings
+    /// (`True`, `False`, `None`) are the trained form. Nested values are JSON.
+    var rendersPythonScalars: Bool { style == .qwenXML && level == 1 }
+
     func startSeparator(depth: Int) -> Int32 {
         if whitespaceSeparated || options.anyWhitespace { return whitespace() }
         guard let indent = options.indent else { return empty() }
@@ -373,8 +377,11 @@ final class JSONSchemaConverter {
                 return regex(try DecimalRangePattern.make(schema))
             }
             return regex(#"-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?"#)
-        case "boolean": return style == .pythonic ? choice([literal("True"), literal("False")]) : choice([literal("true"), literal("false")])
-        case "null": return literal(style == .pythonic ? "None" : "null")
+        case "boolean":
+            if style == .pythonic { return choice([literal("True"), literal("False")]) }
+            if rendersPythonScalars { return choice([literal("true"), literal("false"), literal("True"), literal("False")]) }
+            return choice([literal("true"), literal("false")])
+        case "null": return style == .pythonic ? literal("None") : rendersPythonScalars ? choice([literal("null"), literal("None")]) : literal("null")
         case "array": return try array(schema, depth: depth, hint: hint)
         case "object": return try object(schema, depth: depth, hint: hint)
         default: throw .conversion("Unsupported type \"\(type)\"")
