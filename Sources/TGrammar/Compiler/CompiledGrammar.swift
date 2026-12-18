@@ -167,6 +167,35 @@ struct AdaptiveTokenMask: Sendable, Hashable {
     }
 }
 
+/// Each compiler worker stores one copy of each distinct mask.
+struct MaskBatch: Sendable {
+    private(set) var keys: [ParserStateCacheKey] = []
+    private(set) var records: [Int32] = []
+    private(set) var unique: [AdaptiveTokenMask: Int32] = [:]
+
+    private mutating func record(for mask: AdaptiveTokenMask) -> Int32 {
+        if let index = unique[mask] { return index }
+        let index = Int32(unique.count)
+        unique[mask] = index
+        return index
+    }
+
+    mutating func append(_ key: ParserStateCacheKey, _ mask: AdaptiveTokenMask) {
+        let index = record(for: mask)
+        keys.append(key)
+        records.append(index)
+    }
+
+    mutating func merge(_ batch: consuming MaskBatch) {
+        guard !batch.keys.isEmpty else { return }
+        if keys.isEmpty { self = batch; return }
+        var remap = [Int32](repeating: 0, count: batch.unique.count)
+        for (mask, index) in batch.unique { remap[Int(index)] = record(for: mask) }
+        keys.append(contentsOf: batch.keys)
+        for index in batch.records { records.append(remap[Int(index)]) }
+    }
+}
+
 /// The token masks of a compiled grammar in one buffer, indexed by slot. Decoding reads mask
 /// fields in place through ``mask(at:)``: copying an ``AdaptiveTokenMask`` retains and releases
 /// its seven arrays, which on every token cost as much as clearing the bitmask.
@@ -180,8 +209,10 @@ final class MaskTable: @unchecked Sendable {
     /// unique across rules: slot by element id, so decoding skips hashing the key. -1: no mask
     /// with that element id; -2: several, look up `slots`.
     private let slotByElement: UnsafeMutableBufferPointer<Int32>
-    /// Per slot: the rule and sequence of its key, checked on a dense hit.
-    private let slotOwners: UnsafeMutableBufferPointer<(ruleID: Int32, sequenceID: Int32)>
+    /// Keys in slot order for serialization and validation of dense hits.
+    private let keys: [ParserStateCacheKey]
+    /// Eager states with identical masks share one record. Dynamic slots publish independently.
+    private let records: [Int32]?
     /// Dynamic compilation: computes the masks not yet in `storage`; `nil` when every mask was
     /// compiled up front.
     private let source: LazyMaskSource?
@@ -192,11 +223,11 @@ final class MaskTable: @unchecked Sendable {
     private let publication = Mutex(MaskStorageInterner())
 
     /// Number of slots (every mask, computed or not).
-    var capacity: Int { storage.count }
+    var capacity: Int { keys.count }
 
     /// Number of computed masks.
     var count: Int {
-        guard let ready else { return storage.count }
+        guard let ready else { return keys.count }
         return (0 ..< storage.count).count { ready[$0].load(ordering: .acquiring) != 0 }
     }
 
@@ -205,8 +236,8 @@ final class MaskTable: @unchecked Sendable {
 
     /// The computed masks keyed by state, rebuilt on each access (serialization, tests, debugging).
     var dictionary: [ParserStateCacheKey: AdaptiveTokenMask] {
-        var result = [ParserStateCacheKey: AdaptiveTokenMask](minimumCapacity: slots.count)
-        for (key, slot) in slots where isReady(slot) { result[key] = storage[Int(slot)] }
+        var result = [ParserStateCacheKey: AdaptiveTokenMask](minimumCapacity: keys.count)
+        for (slot, key) in keys.enumerated() where isReady(Int32(slot)) { result[key] = storage[record(for: slot)] }
         return result
     }
 
@@ -215,21 +246,33 @@ final class MaskTable: @unchecked Sendable {
         for index in storage.indices where isReady(Int32(index)) { body(storage[index]) }
     }
 
-    init(_ masks: some Collection<(key: ParserStateCacheKey, value: AdaptiveTokenMask)>) {
-        storage = .allocate(capacity: masks.count)
-        for (index, entry) in masks.enumerated() {
-            (storage.baseAddress.unsafelyUnwrapped + index).initialize(to: entry.value)
+    convenience init(_ masks: some Collection<(key: ParserStateCacheKey, value: AdaptiveTokenMask)>) {
+        var batch = MaskBatch()
+        for (key, mask) in masks { batch.append(key, mask) }
+        self.init(batch)
+    }
+
+    init(_ batch: consuming MaskBatch) {
+        var interner = MaskStorageInterner()
+        storage = .allocate(capacity: batch.unique.count)
+        for (var mask, index) in batch.unique {
+            mask.compact()
+            interner.intern(&mask)
+            storage.initializeElement(at: Int(index), to: mask)
         }
-        (slots, slotByElement, slotOwners) = Self.index(masks.lazy.map { $0.key })
+        records = batch.records.compacted()
+        keys = batch.keys.compacted()
+        (slots, slotByElement) = Self.index(keys)
         source = nil
         ready = nil
     }
 
-    /// A table whose masks `source` computes on demand, one slot per state of `source.states`.
+    /// A table whose masks `source` computes on demand, one slot per state of `source.keys`.
     init(lazy source: LazyMaskSource) {
-        let keys = source.states.map(ParserStateCacheKey.init)
+        records = nil
+        keys = source.keys
         storage = .allocate(capacity: keys.count)
-        (slots, slotByElement, slotOwners) = Self.index(keys)
+        (slots, slotByElement) = Self.index(keys)
         self.source = source
         let ready = UnsafeMutablePointer<Atomic<UInt8>>.allocate(capacity: keys.count)
         for index in 0 ..< keys.count { (ready + index).initialize(to: Atomic<UInt8>(0)) }
@@ -237,23 +280,30 @@ final class MaskTable: @unchecked Sendable {
     }
 
     /// Slot lookup tables for `keys`, slot `i` being the `i`-th key.
-    private static func index(_ keys: some Collection<ParserStateCacheKey>)
-        -> ([ParserStateCacheKey: Int32], UnsafeMutableBufferPointer<Int32>, UnsafeMutableBufferPointer<(ruleID: Int32, sequenceID: Int32)>) {
-        let owners = UnsafeMutableBufferPointer<(ruleID: Int32, sequenceID: Int32)>.allocate(capacity: keys.count)
-        var slots = [ParserStateCacheKey: Int32](minimumCapacity: keys.count)
+    private static func index(_ keys: [ParserStateCacheKey])
+        -> ([ParserStateCacheKey: Int32], UnsafeMutableBufferPointer<Int32>) {
         var maxElement: Int32 = -1
-        for (index, key) in keys.enumerated() {
-            owners.initializeElement(at: index, to: (key.ruleID, key.sequenceID))
-            slots[key] = Int32(index)
-            if key.subElementID == 0 { maxElement = max(maxElement, key.elementID) }
-        }
+        for key in keys where key.subElementID == 0 { maxElement = max(maxElement, key.elementID) }
         let slotByElement = UnsafeMutableBufferPointer<Int32>.allocate(capacity: Int(maxElement) + 1)
         slotByElement.initialize(repeating: -1)
-        for (key, slot) in slots where key.subElementID == 0 && key.elementID >= 0 {
-            let element = Int(key.elementID)
-            slotByElement[element] = slotByElement[element] == -1 ? slot : -2
+        // Only ambiguous or non-dense keys need a hash table.
+        var slots: [ParserStateCacheKey: Int32] = [:]
+        for (index, key) in keys.enumerated() {
+            if key.subElementID == 0, key.elementID >= 0 {
+                let element = Int(key.elementID)
+                let previous = slotByElement[element]
+                if previous == -1 {
+                    slotByElement[element] = Int32(index)
+                    continue
+                }
+                if previous >= 0 {
+                    slots[keys[Int(previous)]] = previous
+                    slotByElement[element] = -2
+                }
+            }
+            slots[key] = Int32(index)
         }
-        return (slots, slotByElement, owners)
+        return (slots, slotByElement)
     }
 
     deinit {
@@ -267,7 +317,6 @@ final class MaskTable: @unchecked Sendable {
             storage.deinitialize()
         }
         storage.deallocate()
-        slotOwners.deallocate()
         slotByElement.deallocate()
     }
 
@@ -277,11 +326,20 @@ final class MaskTable: @unchecked Sendable {
             let slot = slotByElement[Int(state.elementID)]
             if slot == -1 { return nil }
             if slot >= 0 {
-                let owner = slotOwners[Int(slot)]
+                let owner = keys[Int(slot)]
                 if owner.ruleID == state.ruleID, owner.sequenceID == state.sequenceID { return slot }
             }
         }
         return slots[ParserStateCacheKey(state)]
+    }
+
+    @inline(__always)
+    private func record(for slot: Int) -> Int { records.map { Int($0[slot]) } ?? slot }
+
+    var storageBytes: Int {
+        let indexBytes = keys.storageBytes + slotByElement.count * MemoryLayout<Int32>.stride
+        let populated = isDynamic ? count : storage.count
+        return indexBytes + (records?.storageBytes ?? 0) + populated * MemoryLayout<AdaptiveTokenMask>.stride
     }
 
     /// The mask of `slot`, computed first under dynamic compilation. Valid while this table is
@@ -289,7 +347,7 @@ final class MaskTable: @unchecked Sendable {
     @inline(__always)
     func mask(at slot: Int32) -> UnsafePointer<AdaptiveTokenMask> {
         if let ready, ready[Int(slot)].load(ordering: .acquiring) == 0 { materialize(slot) }
-        return UnsafePointer(storage.baseAddress.unsafelyUnwrapped + Int(slot))
+        return UnsafePointer(storage.baseAddress.unsafelyUnwrapped + record(for: Int(slot)))
     }
 
     @inline(__always)
@@ -331,7 +389,7 @@ struct MaskSharing: Sendable {
 
 final class LazyMaskSource: Sendable {
     /// The scanable states, in slot order.
-    let states: [ParserState]
+    let keys: [ParserStateCacheKey]
     private let grammar: Grammar
     private let tokenizerInfo: TokenizerInfo
     private let secondSlicing: TagDispatchSlicing
@@ -344,9 +402,9 @@ final class LazyMaskSource: Sendable {
     /// Idle mask computers (their parser and vocabulary-walk buffers), reused across requests.
     private let computers = Mutex<[TokenMaskComputer]>([])
 
-    init(states: [ParserState], grammar: Grammar, tokenizerInfo: TokenizerInfo, secondSlicing: TagDispatchSlicing, maxThreads: Int,
+    init(keys: [ParserStateCacheKey], grammar: Grammar, tokenizerInfo: TokenizerInfo, secondSlicing: TagDispatchSlicing, maxThreads: Int,
          planSharing: @escaping @Sendable () -> MaskSharing) {
-        self.states = states
+        self.keys = keys
         self.grammar = grammar
         self.tokenizerInfo = tokenizerInfo
         self.secondSlicing = secondSlicing
@@ -356,8 +414,8 @@ final class LazyMaskSource: Sendable {
 
     /// The mask of slot `slot`, as eager compilation computes it.
     func mask(at slot: Int) -> AdaptiveTokenMask {
-        let state = states[slot]
-        let key = ParserStateCacheKey(state)
+        let key = keys[slot]
+        let state = key.compilationState
         let bodies = repetitionBodies.withLock { known in
             if let known { return known }
             let computed = CompiledGrammar.repetitionBodiesIfAny(grammar.storage)
@@ -408,16 +466,10 @@ public final class CompiledGrammar: Sendable {
     init(grammar: Grammar, tokenizerInfo: TokenizerInfo, masks: consuming [ParserStateCacheKey: AdaptiveTokenMask]) {
         self.grammar = grammar
         self.tokenizerInfo = tokenizerInfo
-        let interner = MaskStorageInterner()
-        for index in masks.indices {
-            masks.values[index].compact()
-            interner.intern(&masks.values[index])
-        }
         maskTable = MaskTable(masks)
     }
 
-    /// Workers have already compacted and interned these masks.
-    init(grammar: Grammar, tokenizerInfo: TokenizerInfo, compiledMasks: [(key: ParserStateCacheKey, value: AdaptiveTokenMask)]) {
+    init(grammar: Grammar, tokenizerInfo: TokenizerInfo, compiledMasks: consuming MaskBatch) {
         self.grammar = grammar
         self.tokenizerInfo = tokenizerInfo
         maskTable = MaskTable(compiledMasks)
@@ -451,7 +503,7 @@ public final class CompiledGrammar: Sendable {
 
     /// Heap held by the masks.
     var maskMemorySize: Int {
-        var total = maskTable.count * (MemoryLayout<ParserStateCacheKey>.stride + MemoryLayout<Int32>.stride + MemoryLayout<AdaptiveTokenMask>.stride)
+        var total = maskTable.storageBytes
         // Masks share buffers (within-grammar sharing, interning): count each buffer once.
         var buffers = Set<UnsafeRawPointer>()
         func add<Element>(_ array: [Element]) {
@@ -480,33 +532,31 @@ public final class CompiledGrammar: Sendable {
 /// hashing them would only slow down the compilation of small grammars. Counted-repetition
 /// bitsets are left alone too: each belongs to one repetition budget and they are never equal.
 struct MaskStorageInterner: ~Copyable, Sendable {
-    private let bitsets = Mutex([UInt64: [[UInt32]]]())
-    private let indices = Mutex([UInt64: [[Int32]]]())
+    private var bitsets: [UInt64: [[UInt32]]] = [:]
+    private var indices: [UInt64: [[Int32]]] = [:]
     static let minimumInternedIndices = 64
 
-    func intern(_ mask: inout AdaptiveTokenMask) {
+    mutating func intern(_ mask: inout AdaptiveTokenMask) {
         if mask.storeType == .acceptedBitset, mask.acceptedBitset.vocabSize > 0 {
             var words = mask.acceptedBitset.words
-            if Self.intern(&words, in: bitsets) { mask.acceptedBitset = TokenBitmask(vocabSize: mask.acceptedBitset.vocabSize, words: words) }
+            if Self.intern(&words, in: &bitsets) { mask.acceptedBitset = TokenBitmask(vocabSize: mask.acceptedBitset.vocabSize, words: words) }
         }
-        if mask.acceptedIndices.count >= Self.minimumInternedIndices { _ = Self.intern(&mask.acceptedIndices, in: indices) }
-        if mask.rejectedIndices.count >= Self.minimumInternedIndices { _ = Self.intern(&mask.rejectedIndices, in: indices) }
-        if mask.uncertainIndices.bounds.count >= Self.minimumInternedIndices { mask.uncertainIndices.withBounds { _ = Self.intern(&$0, in: indices) } }
+        if mask.acceptedIndices.count >= Self.minimumInternedIndices { _ = Self.intern(&mask.acceptedIndices, in: &indices) }
+        if mask.rejectedIndices.count >= Self.minimumInternedIndices { _ = Self.intern(&mask.rejectedIndices, in: &indices) }
+        if mask.uncertainIndices.bounds.count >= Self.minimumInternedIndices { mask.uncertainIndices.withBounds { _ = Self.intern(&$0, in: &indices) } }
     }
 
     /// Replaces `values` with an equal array seen before; returns whether it did.
-    private static func intern<Element: FixedWidthInteger & Sendable>(_ values: inout [Element], in table: borrowing Mutex<[UInt64: [[Element]]]>) -> Bool {
+    private static func intern<Element: FixedWidthInteger & Sendable>(_ values: inout [Element], in buckets: inout [UInt64: [[Element]]]) -> Bool {
         let digest = Self.digest(values)
-        return table.withLock { buckets in
-            if let candidates = buckets[digest] {
-                for candidate in candidates where candidate == values {
-                    values = candidate
-                    return true
-                }
+        if let candidates = buckets[digest] {
+            for candidate in candidates where candidate == values {
+                values = candidate
+                return true
             }
-            buckets[digest, default: []].append(values)
-            return false
         }
+        buckets[digest, default: []].append(values)
+        return false
     }
 
     /// A fast content digest (8 bytes per multiply); collisions are resolved by comparison.

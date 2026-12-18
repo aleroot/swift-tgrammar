@@ -26,6 +26,48 @@ struct MemoryFootprintTests {
         return try GrammarCompiler(tokenizerInfo: info, cacheEnabled: false).compile(jsonSchema: schema)
     }
 
+    @Test func denseAndAmbiguousMaskSlotsRoundTrip() throws {
+        let states = [
+            ParserState(ruleID: 0, sequenceID: 0, elementID: 3, ruleStartPos: 0),
+            ParserState(ruleID: 1, sequenceID: 1, elementID: 3, ruleStartPos: 0),
+            ParserState(ruleID: 1, sequenceID: 1, elementID: 4, ruleStartPos: 0),
+            ParserState(ruleID: 1, sequenceID: 1, elementID: 4, ruleStartPos: 0, subElementID: 1),
+        ]
+        let entries = states.enumerated().map { index, state in
+            (key: ParserStateCacheKey(state), value: AdaptiveTokenMask(vocabSize: 4, sortedTokenIDs: [], accepted: [Int32(index)], uncertain: []))
+        }
+        let table = MaskTable(entries)
+        #expect(table.dictionary == Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.value) }))
+        for (index, state) in states.enumerated() {
+            #expect(table.slot(for: state) == Int32(index))
+        }
+        var absent = states[2]
+        absent.ruleID = 2
+        #expect(table.slot(for: absent) == nil)
+    }
+
+    @Test func mergingWorkersSharesEqualMasksAndPreservesSlotOrder() {
+        let masks = (0 ..< 3).map {
+            AdaptiveTokenMask(vocabSize: 3, sortedTokenIDs: [], accepted: [Int32($0)], uncertain: [])
+        }
+        let order = [0, 1, 1, 2, 0]
+        var first = MaskBatch()
+        var second = MaskBatch()
+        for (index, id) in order.enumerated() {
+            let state = ParserState(ruleID: 0, sequenceID: 0, elementID: Int32(index), ruleStartPos: 0)
+            if index < 2 { first.append(ParserStateCacheKey(state), masks[id]) }
+            else { second.append(ParserStateCacheKey(state), masks[id]) }
+        }
+        first.merge(second)
+        #expect(first.unique.count == masks.count)
+        let table = MaskTable(first)
+        #expect(table.count == order.count)
+        #expect(table.dictionary.count == order.count)
+        for (index, id) in order.enumerated() {
+            #expect(table.mask(at: Int32(index)).pointee == masks[id])
+        }
+    }
+
     /// Masks are built in the computer's scratch buffers, which grow to the vocabulary size.
     /// Before compaction a mask holding a few indices kept that whole buffer alive.
     @Test func masksKeepNoScratchCapacity() throws {

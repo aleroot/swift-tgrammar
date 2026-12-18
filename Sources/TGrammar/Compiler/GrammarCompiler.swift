@@ -228,7 +228,7 @@ public final class GrammarCompiler: Sendable {
         }
         let secondSlicing = TagDispatchSlicing(storage, tokenizerInfo.sortedTokens)
         // Masks are computed for every scanable state of every rule's automaton.
-        var collected: [(state: ParserState, isRoot: Bool)] = []
+        var collected: [ParserStateCacheKey] = []
         var walker = ReachableStateWalker(storage.completeFSM.unsafelyUnwrapped)
         for ruleID in 0 ..< Int32(storage.ruleCount) {
             if let tables = grammar.parserTables, !tables.ruleFlags(of: ruleID).contains(.hasMasks) { continue }
@@ -237,7 +237,7 @@ public final class GrammarCompiler: Sendable {
             walker.walk(from: fsm.start)
             for stateID in walker.states.sorted() where fsm.isScanableState(stateID) {
                 let state = ParserState(ruleID: ruleID, sequenceID: rule.bodyExprID, elementID: stateID, ruleStartPos: ParserState.noPreviousInputPosition, budgetDeadline: 0)
-                collected.append((state, ruleID == storage.rootRuleID))
+                collected.append(ParserStateCacheKey(state))
             }
         }
 
@@ -245,17 +245,17 @@ public final class GrammarCompiler: Sendable {
             // Tag-dispatch data, automaton hashes and the sharing plan are computed with the first
             // mask: compilation itself only prepares the grammar. Masks are shared the way eager
             // compilation shares them (rule-level cache, or among this grammar's rules).
-            let states = collected.map(\.state)
+            let keys = collected.compacted()
             let ruleLevelCache = ruleLevelCache, tokenizerInfo = tokenizerInfo, minimumSharedScan = minimumSharedScan
             let withinGrammar = sharesMasksWithinGrammar && !(grammar.parserTables?.hasCharBudgetRules ?? false)
-            let source = LazyMaskSource(states: states, grammar: grammar, tokenizerInfo: tokenizerInfo, secondSlicing: secondSlicing,
+            let source = LazyMaskSource(keys: keys, grammar: grammar, tokenizerInfo: tokenizerInfo, secondSlicing: secondSlicing,
                                         maxThreads: maxThreads) {
                 if let ruleLevelCache { return MaskSharing(cache: ruleLevelCache, hashes: GrammarFSMHasher.apply(grammar), sharedKeys: nil) }
-                guard withinGrammar, Self.rulesMayShareMasks(storage, states, tokenizerInfo, minimumSharedScan) else { return MaskSharing() }
+                guard withinGrammar, Self.rulesMayShareMasks(storage, keys, tokenizerInfo, minimumSharedScan) else { return MaskSharing() }
                 let hashes = GrammarFSMHasher.apply(grammar)
                 var seen = Set<RuleLevelCacheKey>(), repeated = Set<RuleLevelCacheKey>()
-                for state in states {
-                    if let key = TokenMaskComputer.automatonKey(storage, hashes, state), !seen.insert(key).inserted { repeated.insert(key) }
+                for stateKey in keys {
+                    if let key = TokenMaskComputer.automatonKey(storage, hashes, stateKey.compilationState), !seen.insert(key).inserted { repeated.insert(key) }
                 }
                 if repeated.isEmpty { return MaskSharing() }
                 return MaskSharing(cache: RuleLevelCache(maxBytes: nil), hashes: hashes, sharedKeys: repeated)
@@ -265,17 +265,12 @@ public final class GrammarCompiler: Sendable {
 
         // Repetition classifiers split the vocabulary among workers themselves.
         // Keep them out of the parallel jobs that replay tokens through the parser.
-        let interner = MaskStorageInterner()
-        var compiled: [(key: ParserStateCacheKey, value: AdaptiveTokenMask)] = []
-        compiled.reserveCapacity(collected.count)
+        var compiled = MaskBatch()
         if let bodies = CompiledGrammar.repetitionBodiesIfAny(storage) {
-            collected.removeAll { job in
-                let key = ParserStateCacheKey(job.state)
+            collected.removeAll { key in
                 guard CompiledGrammar.needsRepeatInterior(key, storage, bodies) else { return false }
-                var mask = CompiledGrammar.repeatMask(key, storage, tokenizerInfo, bodies, maxThreads: maxThreads)
-                mask.compact()
-                interner.intern(&mask)
-                compiled.append((key, mask))
+                let mask = CompiledGrammar.repeatMask(key, storage, tokenizerInfo, bodies, maxThreads: maxThreads)
+                compiled.append(key, mask)
                 return true
             }
         }
@@ -286,7 +281,7 @@ public final class GrammarCompiler: Sendable {
         // its own (for an exact lookahead), and all of them run the same automaton. The mask of
         // such a state is computed once and adapted to every other rule's lookahead.
 
-        var maskCache = ruleLevelCache ?? (sharesMasksWithinGrammar && Self.rulesMayShareMasks(storage, jobs.lazy.map(\.state), tokenizerInfo, minimumSharedScan) ? RuleLevelCache(maxBytes: nil) : nil)
+        var maskCache = ruleLevelCache ?? (sharesMasksWithinGrammar && Self.rulesMayShareMasks(storage, jobs, tokenizerInfo, minimumSharedScan) ? RuleLevelCache(maxBytes: nil) : nil)
         let fsmHashes = maskCache.map { _ in GrammarFSMHasher.apply(grammar) }
 
         // States whose automaton was seen in an earlier job wait for a second round, so they
@@ -300,14 +295,16 @@ public final class GrammarCompiler: Sendable {
             var seen = Set<RuleLevelCacheKey>()
             var repeated = Set<RuleLevelCacheKey>()
             for index in jobs.indices {
-                if let key = TokenMaskComputer.automatonKey(storage, fsmHashes, jobs[index].state), !seen.insert(key).inserted {
+                if let key = TokenMaskComputer.automatonKey(storage, fsmHashes, jobs[index].compilationState), !seen.insert(key).inserted {
                     secondRound.append(index)
                     repeated.insert(key)
                 } else {
                     firstRound.append(index)
                 }
             }
-            if ruleLevelCache == nil {
+            // If even the records cannot fit, keep only masks reused in this compilation.
+            let exceedsBudget = ruleLevelCache?.maxBytes.map { seen.count > $0 / MemoryLayout<AdaptiveTokenMask>.stride } ?? false
+            if ruleLevelCache == nil || exceedsBudget {
                 sharedKeys = repeated
                 if repeated.isEmpty { maskCache = nil }
             }
@@ -324,12 +321,12 @@ public final class GrammarCompiler: Sendable {
         let compute: @Sendable (inout TokenMaskComputer?, Int) -> AdaptiveTokenMask = { computer, index in
             let job = jobs[index]
             if computer == nil {
-                computer = TokenMaskComputer(grammar: grammar, initialState: job.state, tagDispatchSecondSlicing: secondSlicing, tokenizerInfo: self.tokenizerInfo,
+                computer = TokenMaskComputer(grammar: grammar, initialState: job.compilationState, tagDispatchSecondSlicing: secondSlicing, tokenizerInfo: self.tokenizerInfo,
                                              ruleLevelCache: sharedMaskCache, fsmHashes: fsmHashes, sharedKeys: sharedKeySet)
             } else {
-                computer!.reset(initialState: job.state)
+                computer!.reset(initialState: job.compilationState)
             }
-            return computer!.adaptiveTokenMask(isRootRule: job.isRoot)
+            return computer!.adaptiveTokenMask(isRootRule: job.ruleID == storage.rootRuleID)
         }
         for round in [firstRound, secondRound] where !round.isEmpty {
             let workers = min(maxThreads, round.count)
@@ -337,7 +334,7 @@ public final class GrammarCompiler: Sendable {
             let nextJob = Mutex(0)
             let work: @Sendable (Int) -> Void = { _ in
                 var computer: TokenMaskComputer?
-                var batch: [(key: ParserStateCacheKey, value: AdaptiveTokenMask)] = []
+                var batch = MaskBatch()
                 while true {
                     let range = nextJob.withLock { next in
                         let start = next
@@ -345,22 +342,19 @@ public final class GrammarCompiler: Sendable {
                         return start ..< next
                     }
                     guard !range.isEmpty else { break }
-                    batch.removeAll(keepingCapacity: true)
                     for position in range {
-                        var mask = compute(&computer, round[position])
-                        mask.compact()
-                        interner.intern(&mask)
-                        batch.append((ParserStateCacheKey(jobs[round[position]].state), mask))
+                        let index = round[position]
+                        batch.append(jobs[index], compute(&computer, index))
                     }
-                    results.withLock { $0.append(contentsOf: batch) }
                 }
+                results.withLock { $0.merge(batch) }
             }
             if workers == 1 { work(0) }
             else { DispatchQueue.concurrentPerform(iterations: workers, execute: work) }
         }
 
         let masks = results.withLock { masks in
-            defer { masks = [] }
+            defer { masks = MaskBatch() }
             return masks
         }
         return CompiledGrammar(grammar: grammar, tokenizerInfo: tokenizerInfo, compiledMasks: masks)
@@ -370,7 +364,7 @@ public final class GrammarCompiler: Sendable {
     /// by the automaton's state and edge counts (besides its canonical hash), so it takes two
     /// rules of equal counts, each with a state whose first bytes start ``minimumSharedScan``
     /// tokens.
-    private static func rulesMayShareMasks(_ grammar: GrammarStorage, _ states: some Sequence<ParserState>, _ tokenizerInfo: TokenizerInfo,
+    private static func rulesMayShareMasks(_ grammar: GrammarStorage, _ states: [ParserStateCacheKey], _ tokenizerInfo: TokenizerInfo,
                                            _ minimumSharedScan: Int) -> Bool {
         let bounds = tokenizerInfo.firstByteBounds
         var sizes: [Int: Int32] = [:]
@@ -417,5 +411,13 @@ enum ProcessorCount {
         return max(1, Int(sysconf(Int32(_SC_NPROCESSORS_ONLN))))
         #endif
         return 1
+    }
+}
+
+extension ParserStateCacheKey {
+    /// Compilation starts each automaton state without a parent or prior input.
+    var compilationState: ParserState {
+        ParserState(ruleID: ruleID, sequenceID: sequenceID, elementID: elementID,
+                    ruleStartPos: ParserState.noPreviousInputPosition, budgetDeadline: 0, subElementID: subElementID)
     }
 }
