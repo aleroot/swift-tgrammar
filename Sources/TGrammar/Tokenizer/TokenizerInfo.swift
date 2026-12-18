@@ -141,6 +141,9 @@ public final class TokenizerInfo: Sendable {
     /// with a byte `>= b` (257 entries, the last one `sortedTokens.count`): the tokens starting
     /// with `b` are `firstByteBounds[b] ..< firstByteBounds[b + 1]`.
     let firstByteBounds: [Int32]
+    static let jsonWhitespace = ByteSet([9, 10, 13, 32])
+    /// Sorted vocabulary indices of nonempty tokens made only of JSON whitespace.
+    let whitespaceTokens: IndexRuns
 
     /// Pieces whose presence marks a token as a stop token when none are given explicitly:
     /// Llama 2 `</s>`, Llama 3 `<|end_of_text|>` / `<|eot_id|>`, Phi-2 `<|endoftext|>`, Gemma
@@ -284,6 +287,21 @@ public final class TokenizerInfo: Sendable {
         trieSubtreeEnds = ends
         maxTokenChars = maxChars
         firstByteBounds = bounds
+
+        // Once a token contains a non-space byte, so does its entire subtree.
+        var whitespace: [Int32] = []
+        Self.jsonWhitespace.forEachRun { lower, upper in
+            var i = bounds[lower]
+            while i < bounds[upper] {
+                if sorted[Int(i)].allSatisfy(Self.jsonWhitespace.contains) {
+                    whitespace.append(i)
+                    i += 1
+                } else {
+                    i = ends[Int(i)]
+                }
+            }
+        }
+        whitespaceTokens = IndexRuns(whitespace)
     }
 
     /// Builds the tokenizer info from pieces given as strings. See ``init(encodedVocab:vocabType:vocabSize:stopTokenIDs:addPrefixSpace:)``.

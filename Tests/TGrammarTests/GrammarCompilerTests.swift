@@ -71,6 +71,23 @@ struct GrammarCompilerTests {
         #expect(builder.storage.exprCount == 3)
     }
 
+    @Test func whitespaceRunsMatchReplayAcrossByteIntervals() throws {
+        let grammar = try Grammar(ebnf: #"root ::= [ \n\t\r]* ":" [ \n\t\r]* "x""#)
+        let tokens = ["\t", "\n", "\r", " ", " ", "  ", "  :", "  : x", "  !", "\r\n", "\t :", ":", "x"]
+        let info = try TokenizerInfo(encodedVocab: tokens)
+        let compiled = try GrammarCompiler(tokenizerInfo: info).compile(grammar)
+        for prefix in ["", "  ", ":", ":\t"] {
+            var matcher = GrammarMatcher(compiled, terminateWithoutStopToken: true)
+            if !prefix.isEmpty { try #require(matcher.acceptString(prefix) == true) }
+            var mask = TokenBitmask(vocabSize: tokens.count)
+            matcher.fillNextTokenBitmask(&mask)
+            for index in tokens.indices {
+                var replay = matcher
+                #expect(mask[index] == replay.acceptToken(Int32(index)))
+            }
+        }
+    }
+
     @Test func literalPrefixFilteringMatchesReplay() throws {
         let grammar = try Grammar(ebnf: """
         root ::= (key | accent) "!"

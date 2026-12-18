@@ -482,7 +482,8 @@ struct TokenMaskComputer {
         // The walk appends once per vocabulary token; pointer-backed buffers avoid a checked
         // array write each time. Accepted tokens all lie in the intervals: one exact allocation
         // instead of a doubling chain (whose last step held 1.5x the list).
-        acceptedOut.reserveCapacity(possibleCount)
+        // Reserve only for broad scans. A space prefix alone can cover thousands of rejected tokens.
+        if possibleCount > sortedCount / 2 { acceptedOut.reserveCapacity(possibleCount) }
         var fillRejected = (sortedCount - possibleCount) < AdaptiveTokenMask.bitsetThreshold
 
         /// Token `index` as a raw view into the packed vocabulary.
@@ -515,6 +516,10 @@ struct TokenMaskComputer {
         let definiteAccepted: TokenBitmask? = isTagDispatch ? tagDispatchSecondSlicing.bitset(for: initialRuleID) : nil
 
         var previousIndex: Int = -1
+        // The loop accepts every byte of a whitespace-only token without parser replay.
+        let whitespace = speculative && !isTagDispatch && speculativeMask == TokenizerInfo.jsonWhitespace
+            && tokenEdgeAccepted.isEmpty ? tokenizerInfo.whitespaceTokens : IndexRuns()
+        var run = 0
         var skipCursor = 0
         for (intervalIndex, interval) in intervals.enumerated() {
             var i = interval.lowerBound
@@ -531,6 +536,13 @@ struct TokenMaskComputer {
                     } else {
                         i = lastRejectedRange - 1
                     }
+                    continue
+                }
+                if run < whitespace.runCount, i == whitespace.start(ofRun: run) {
+                    let end = min(interval.upperBound, whitespace.end(ofRun: run))
+                    for index in i ..< end { acceptedOut.append(index) }
+                    i = end - 1
+                    run += 1
                     continue
                 }
                 let token = token(Int(i))
