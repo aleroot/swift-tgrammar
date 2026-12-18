@@ -33,6 +33,31 @@ final class MatcherBox {
 struct GrammarMatcherTests {
     private static let jsonVocab = ["<s>", "</s>", "a", "abc", "b\"", "\"", ":\"", "{", "}", ", ", "6", ":", "\n", " ", "\"a\":true"]
 
+    @Test func regexLoopMaskFollowsParentAfterRollbackAndReset() throws {
+        let grammar = try Grammar(ebnf: """
+        root ::= "a" value "!" | "b" value "?"
+        value ::= Regex("x[xy]*z")
+        """)
+        let tokens = ["a", "b", "x", "!", "?", "xz!", "xz?"]
+        let info = try TokenizerInfo(encodedVocab: tokens)
+        for dynamic in [false, true] {
+            let compiler = GrammarCompiler(tokenizerInfo: info, dynamicCompilation: dynamic)
+            let matcher = MatcherBox(GrammarMatcher(try compiler.compile(grammar)))
+            for prefix in ["ax", "bx", "ax"] {
+                try #require(matcher.acceptString(prefix))
+                let first = matcher.nextTokenBitmask()
+                let branch = matcher.fork()
+                try #require(branch.acceptToken(2))
+                let repeated = branch.nextTokenBitmask()
+                #expect(first == repeated)
+                for id in tokens.indices {
+                    #expect(repeated[id] == branch.fork().acceptToken(Int32(id)))
+                }
+                if prefix == "bx" { matcher.reset() } else { matcher.rollback(1) }
+            }
+        }
+    }
+
     /// A matcher over a tokenizer-less grammar, for string acceptance.
     private func stringMatcher(_ ebnf: String) throws -> MatcherBox {
         let tokenizerInfo = try TokenizerInfo(encodedVocab: [String]())

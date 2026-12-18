@@ -59,6 +59,18 @@ struct GrammarCompilerTests {
         }
     }
 
+    @Test func regexStorageRequiresEqualPatternAndStringMode() {
+        var builder = GrammarBuilder()
+        let plain = builder.addRegex("[ab]".utf8)
+        let duplicate = builder.addRegex("[ab]".utf8)
+        let different = builder.addRegex("[ac]".utf8)
+        let quoted = builder.addRegex("[ac]".utf8, isJSONString: true)
+        #expect(plain == duplicate)
+        #expect(plain != different)
+        #expect(different != quoted)
+        #expect(builder.storage.exprCount == 3)
+    }
+
     @Test func batchedMasksMatchReplayAcrossRuleBoundaries() throws {
         let keys = (0 ..< 37).map { "field_\($0)" }
         let rules = keys.enumerated().map { index, key in

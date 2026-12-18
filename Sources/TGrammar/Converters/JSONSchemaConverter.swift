@@ -230,7 +230,7 @@ final class JSONSchemaConverter {
         }
     }
 
-    func rule(_ schema: JSONValue, depth: Int, hint: String) throws(GrammarError) -> Int32 {
+    func rule(_ schema: JSONValue, depth: Int, hint: String, shareString: Bool = false) throws(GrammarError) -> Int32 {
         guard depth < 512 else { throw .conversion("Schema is nested deeper than 512 levels") }
         try StackGuard.check()
         if let pointer = schema["$ref"] {
@@ -238,6 +238,10 @@ final class JSONSchemaConverter {
             return try rule(resolve(pointer), depth: depth, hint: hint)
         }
         if let direct = try directRule(schema) { return direct }
+        // Unordered fields can end in different positions. Share only plain JSON strings.
+        let plainString = shareString && schema["type"]?.string == "string"
+            && schema.members?.allSatisfy { ["type", "description", "title", "default", "examples"].contains($0.key) } == true
+        if plainString, let existing = builder.jsonStringProperty { return existing }
         let key = RuleKey(schema: schema, depth: options.anyWhitespace || options.indent == nil ? 0 : depth, context: context, compact: compact)
         // Scalar values cannot recurse, so each occurrence gets its own rule: a rule referenced
         // once has an exact lookahead derived from what follows it, which resolves the tokens
@@ -248,6 +252,7 @@ final class JSONSchemaConverter {
         if !isScalar { rules[key] = id } // Declare before traversing children: recursive $refs share this rule.
         let body = try expression(schema, depth: depth, hint: hint)
         builder.updateRuleBody(id, body)
+        if plainString { builder.jsonStringProperty = id }
         return id
     }
 
@@ -873,8 +878,9 @@ final class JSONSchemaConverter {
         }
         guard !extraChoices.isEmpty || spec.min <= spec.properties.count else { throw .conversion("minProperties exceeds declared properties") }
         let extra = extraChoices.isEmpty ? nil : choice(extraChoices)
+        let shareString = style == .json && anyOrder && spec.properties.count > 1 && options.excludes.isEmpty
         let fields = try spec.properties.map { property throws(GrammarError) in
-            let value = try rule(property.value, depth: depth + 1, hint: hint + "_" + property.key)
+            let value = try rule(property.value, depth: depth + 1, hint: hint + "_" + property.key, shareString: shareString)
             return try formatProperty(key: property.key, value: value, schema: property.value, hint: hint)
         }
         let trackedLimit = 12

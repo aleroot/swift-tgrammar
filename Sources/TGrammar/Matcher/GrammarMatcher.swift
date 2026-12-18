@@ -57,6 +57,9 @@ public struct GrammarMatcher: Sendable {
     private var temporaryInputBytes: [UInt8] = []
     private var temporaryInputStartRow = -1
 
+    /// A regex loop can return to the same state and parent row. Rollback can replace that row.
+    private var loopMask: (state: ParserState, mask: TokenBitmask, allowsAll: Bool)?
+
     // Scratch for mask filling.
     private var scratchAccepted: TokenBitmask
     /// Whether `scratchAccepted` may hold bits; clearing it is a full pass over the vocabulary,
@@ -121,6 +124,7 @@ public struct GrammarMatcher: Sendable {
 
     /// Returns the matcher to its initial state.
     public mutating func reset() {
+        loopMask = nil
         tokenLengthHistory.removeAll(keepingCapacity: true)
         stopTokenAccepted = false
         parser.currentTokenIndex = -1
@@ -630,6 +634,7 @@ public struct GrammarMatcher: Sendable {
 
     /// Undoes the last `count` accepted tokens (or strings).
     public mutating func rollback(_ count: Int = 1) {
+        loopMask = nil
         precondition(count <= tokenLengthHistory.count, "Intended to rollback \(count) tokens, but only the last \(tokenLengthHistory.count) steps of history are saved")
         var remaining = count
         while remaining > 0 {
@@ -1018,6 +1023,12 @@ public struct GrammarMatcher: Sendable {
         scratchStates.removeAll(keepingCapacity: true)
         for state in parser.latestScanableStates where !(skipExpired && parser.isExpiredState(state)) { scratchStates.append(state) }
 
+        if let loopMask, scratchStates.count == 1, scratchStates[0] == loopMask.state, !parser.isCompleted {
+            bitmask = loopMask.mask
+            return loopMask.allowsAll
+        }
+        loopMask = nil
+
         // Accepted = union over states; rejected = intersection over states ({-1} = universe).
         if scratchAcceptedDirty {
             scratchAccepted.clearAll()
@@ -1208,7 +1219,13 @@ public struct GrammarMatcher: Sendable {
             }
         }
 
-        return setTokenBitmask(&bitmask, rejected: scratchRejected, canReachEnd: parser.isCompleted)
+        let allowsAll = setTokenBitmask(&bitmask, rejected: scratchRejected, canReachEnd: parser.isCompleted)
+        if scratchStateSlots.count == 1, !parser.hasBudgetRules, !parser.hasCharBudgetRules, !parser.isCompleted,
+           let (state, slot) = scratchStateSlots.first, !table.mask(at: slot).pointee.uncertainIndices.isEmpty,
+           grammar.kind(of: state.sequenceID) == .regex {
+            loopMask = (state, bitmask, allowsAll)
+        }
+        return allowsAll
     }
 
     /// Near a character budget boundary every token is checked against the remaining budget.

@@ -15,6 +15,50 @@ struct ToolCallingTests {
         return GrammarMatcher(try compiler.compile(structuralFormat: format), terminateWithoutStopToken: true)
     }
 
+    @Test func sharedPrefixKeepsToolArgumentsSeparate() throws {
+        let tools: [ToolDefinition] = [
+            .init(name: "get_a", parameters: .object(properties: [
+                .init("x", .string(), required: true), .init("y", .string(), required: true),
+            ])),
+            .init(name: "get_ab", parameters: .object(properties: [
+                .init("x", .string(pattern: "^a$"), required: true), .init("z", .string(), required: true),
+            ])),
+        ]
+        let prefix = "\n{\"name\": \"get_"
+        let valid = [
+            #"a", "arguments": {"y":"two","x":"b"}}"#,
+            #"ab", "arguments": {"x":"a","z":"two"}}"#,
+        ]
+        let invalid = [
+            #"ab", "arguments": {"x":"b","z":"two"}}"#,
+            #"a", "arguments": {"x":"a","z":"two"}}"#,
+            #"a", "arguments": {"x":"a","x":"b"}}"#,
+            #"a", "arguments": {"y":"two"}}"#,
+        ]
+        let pieces = ["<tool_call>", "</tool_call>", prefix] + (valid + invalid).map { $0 + "\n" }
+            + (valid + invalid).map { prefix + $0 + "\n" }
+        let info = try TokenizerInfo(encodedVocab: pieces)
+        for dynamic in [false, true] {
+            let compiler = GrammarCompiler(tokenizerInfo: info, dynamicCompilation: dynamic)
+            let grammar = try compiler.compile(toolCalls: tools, model: .qwen3, choice: .required, reasoning: .disabled,
+                                               parallelCalls: false, anyOrder: true, tokenMarkers: true)
+            var matcher = GrammarMatcher(grammar, terminateWithoutStopToken: true)
+            try #require(matcher.acceptToken(0) == true)
+            for split in [false, true] {
+                if split { try #require(matcher.acceptToken(2) == true) }
+                var mask = TokenBitmask(vocabSize: pieces.count)
+                matcher.fillNextTokenBitmask(&mask)
+                for index in (valid + invalid).indices {
+                    let token = Int32(3 + index + (split ? 0 : valid.count + invalid.count))
+                    var probe = matcher
+                    let accepted = probe.acceptToken(token) && probe.acceptToken(1) && probe.isCompleted
+                    #expect(accepted == valid.indices.contains(index))
+                    #expect(mask[token] == accepted)
+                }
+            }
+        }
+    }
+
     @Test func automaticRequiredAndForcedChoices() throws {
         for (choice, accepted, rejected) in [
             (ToolChoice.automatic, ["Sunny.", call, "Checking. " + call, call + "\n" + call], [call.replacingOccurrences(of: "weather", with: "unknown")]),

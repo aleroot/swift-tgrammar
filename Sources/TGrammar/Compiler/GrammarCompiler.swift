@@ -196,14 +196,15 @@ public final class GrammarCompiler: Sendable {
             }
             let value = try compute()
             completed = value
+            let bytes = value.memorySize
             cache.withLock { cache in
                 // Oversized entries are returned without violating the cache's memory budget.
                 guard cache.generation == gate.generation,
-                      grammarCacheBytes.map({ value.memorySize <= $0 }) ?? true else { return }
+                      grammarCacheBytes.map({ bytes <= $0 }) ?? true else { return }
                 if cache.entries[key] == nil {
                     cache.entries[key] = value
                     cache.order.append(key)
-                    cache.totalBytes += value.memorySize
+                    cache.totalBytes += bytes
                     if let grammarCacheBytes {
                         while cache.totalBytes > grammarCacheBytes, cache.order.count > 1 {
                             let evicted = cache.order.removeFirst()
@@ -264,12 +265,17 @@ public final class GrammarCompiler: Sendable {
 
         // Repetition classifiers split the vocabulary among workers themselves.
         // Keep them out of the parallel jobs that replay tokens through the parser.
-        var repeatMasks: [ParserStateCacheKey: AdaptiveTokenMask] = [:]
+        let interner = MaskStorageInterner()
+        var compiled: [(key: ParserStateCacheKey, value: AdaptiveTokenMask)] = []
+        compiled.reserveCapacity(collected.count)
         if let bodies = CompiledGrammar.repetitionBodiesIfAny(storage) {
             collected.removeAll { job in
                 let key = ParserStateCacheKey(job.state)
                 guard CompiledGrammar.needsRepeatInterior(key, storage, bodies) else { return false }
-                repeatMasks[key] = CompiledGrammar.repeatMask(key, storage, tokenizerInfo, bodies, maxThreads: maxThreads)
+                var mask = CompiledGrammar.repeatMask(key, storage, tokenizerInfo, bodies, maxThreads: maxThreads)
+                mask.compact()
+                interner.intern(&mask)
+                compiled.append((key, mask))
                 return true
             }
         }
@@ -313,8 +319,7 @@ public final class GrammarCompiler: Sendable {
         let sharedKeySet = sharedKeys
 
         // Publish batches so workers do not contend for the result lock on every state.
-        repeatMasks.reserveCapacity(repeatMasks.count + jobs.count)
-        let results = Mutex(consume repeatMasks)
+        let results = Mutex(consume compiled)
         // Each worker reuses one computer (its parser and buffers) across its jobs.
         let compute: @Sendable (inout TokenMaskComputer?, Int) -> AdaptiveTokenMask = { computer, index in
             let job = jobs[index]
@@ -332,8 +337,7 @@ public final class GrammarCompiler: Sendable {
             let nextJob = Mutex(0)
             let work: @Sendable (Int) -> Void = { _ in
                 var computer: TokenMaskComputer?
-                var interner = MaskStorageInterner()
-                var batch: [AdaptiveTokenMask] = []
+                var batch: [(key: ParserStateCacheKey, value: AdaptiveTokenMask)] = []
                 while true {
                     let range = nextJob.withLock { next in
                         let start = next
@@ -346,13 +350,9 @@ public final class GrammarCompiler: Sendable {
                         var mask = compute(&computer, round[position])
                         mask.compact()
                         interner.intern(&mask)
-                        batch.append(mask)
+                        batch.append((ParserStateCacheKey(jobs[round[position]].state), mask))
                     }
-                    results.withLock { masks in
-                        for (offset, position) in range.enumerated() {
-                            masks[ParserStateCacheKey(jobs[round[position]].state)] = batch[offset]
-                        }
-                    }
+                    results.withLock { $0.append(contentsOf: batch) }
                 }
             }
             if workers == 1 { work(0) }
@@ -360,10 +360,10 @@ public final class GrammarCompiler: Sendable {
         }
 
         let masks = results.withLock { masks in
-            defer { masks = [:] }
+            defer { masks = [] }
             return masks
         }
-        return CompiledGrammar(grammar: grammar, tokenizerInfo: tokenizerInfo, masks: masks)
+        return CompiledGrammar(grammar: grammar, tokenizerInfo: tokenizerInfo, compiledMasks: masks)
     }
 
     /// Whether two rules could usefully share a mask within the grammar. Shared masks are keyed

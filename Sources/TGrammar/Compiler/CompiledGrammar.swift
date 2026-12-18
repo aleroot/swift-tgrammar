@@ -215,12 +215,12 @@ final class MaskTable: @unchecked Sendable {
         for index in storage.indices where isReady(Int32(index)) { body(storage[index]) }
     }
 
-    init(_ masks: [ParserStateCacheKey: AdaptiveTokenMask]) {
+    init(_ masks: some Collection<(key: ParserStateCacheKey, value: AdaptiveTokenMask)>) {
         storage = .allocate(capacity: masks.count)
         for (index, entry) in masks.enumerated() {
             (storage.baseAddress.unsafelyUnwrapped + index).initialize(to: entry.value)
         }
-        (slots, slotByElement, slotOwners) = Self.index(masks.keys)
+        (slots, slotByElement, slotOwners) = Self.index(masks.lazy.map { $0.key })
         source = nil
         ready = nil
     }
@@ -408,12 +408,19 @@ public final class CompiledGrammar: Sendable {
     init(grammar: Grammar, tokenizerInfo: TokenizerInfo, masks: consuming [ParserStateCacheKey: AdaptiveTokenMask]) {
         self.grammar = grammar
         self.tokenizerInfo = tokenizerInfo
-        var interner = MaskStorageInterner()
+        let interner = MaskStorageInterner()
         for index in masks.indices {
             masks.values[index].compact()
             interner.intern(&masks.values[index])
         }
         maskTable = MaskTable(masks)
+    }
+
+    /// Workers have already compacted and interned these masks.
+    init(grammar: Grammar, tokenizerInfo: TokenizerInfo, compiledMasks: [(key: ParserStateCacheKey, value: AdaptiveTokenMask)]) {
+        self.grammar = grammar
+        self.tokenizerInfo = tokenizerInfo
+        maskTable = MaskTable(compiledMasks)
     }
 
     /// A dynamically compiled grammar: masks are computed when a matcher first needs them.
@@ -472,32 +479,34 @@ public final class CompiledGrammar: Sendable {
 /// and a 150k-token bitset costs 19 KB. Short index lists are left alone: they are cheap, and
 /// hashing them would only slow down the compilation of small grammars. Counted-repetition
 /// bitsets are left alone too: each belongs to one repetition budget and they are never equal.
-struct MaskStorageInterner {
-    private var bitsets: [UInt64: [[UInt32]]] = [:]
-    private var indices: [UInt64: [[Int32]]] = [:]
+struct MaskStorageInterner: ~Copyable, Sendable {
+    private let bitsets = Mutex([UInt64: [[UInt32]]]())
+    private let indices = Mutex([UInt64: [[Int32]]]())
     static let minimumInternedIndices = 64
 
-    mutating func intern(_ mask: inout AdaptiveTokenMask) {
+    func intern(_ mask: inout AdaptiveTokenMask) {
         if mask.storeType == .acceptedBitset, mask.acceptedBitset.vocabSize > 0 {
             var words = mask.acceptedBitset.words
-            if Self.intern(&words, in: &bitsets) { mask.acceptedBitset = TokenBitmask(vocabSize: mask.acceptedBitset.vocabSize, words: words) }
+            if Self.intern(&words, in: bitsets) { mask.acceptedBitset = TokenBitmask(vocabSize: mask.acceptedBitset.vocabSize, words: words) }
         }
-        if mask.acceptedIndices.count >= Self.minimumInternedIndices { _ = Self.intern(&mask.acceptedIndices, in: &indices) }
-        if mask.rejectedIndices.count >= Self.minimumInternedIndices { _ = Self.intern(&mask.rejectedIndices, in: &indices) }
-        if mask.uncertainIndices.bounds.count >= Self.minimumInternedIndices { mask.uncertainIndices.withBounds { _ = Self.intern(&$0, in: &indices) } }
+        if mask.acceptedIndices.count >= Self.minimumInternedIndices { _ = Self.intern(&mask.acceptedIndices, in: indices) }
+        if mask.rejectedIndices.count >= Self.minimumInternedIndices { _ = Self.intern(&mask.rejectedIndices, in: indices) }
+        if mask.uncertainIndices.bounds.count >= Self.minimumInternedIndices { mask.uncertainIndices.withBounds { _ = Self.intern(&$0, in: indices) } }
     }
 
     /// Replaces `values` with an equal array seen before; returns whether it did.
-    private static func intern<Element: FixedWidthInteger>(_ values: inout [Element], in table: inout [UInt64: [[Element]]]) -> Bool {
+    private static func intern<Element: FixedWidthInteger & Sendable>(_ values: inout [Element], in table: borrowing Mutex<[UInt64: [[Element]]]>) -> Bool {
         let digest = Self.digest(values)
-        if let candidates = table[digest] {
-            for candidate in candidates where candidate == values {
-                values = candidate
-                return true
+        return table.withLock { buckets in
+            if let candidates = buckets[digest] {
+                for candidate in candidates where candidate == values {
+                    values = candidate
+                    return true
+                }
             }
+            buckets[digest, default: []].append(values)
+            return false
         }
-        table[digest, default: []].append(values)
-        return false
     }
 
     /// A fast content digest (8 bytes per multiply); collisions are resolved by comparison.

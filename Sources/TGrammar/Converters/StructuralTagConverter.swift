@@ -90,6 +90,23 @@ final class StructuralTagConverter {
         return ruleID
     }
 
+    /// Scan the common literal after a required opener once, before branching by tool name.
+    private func commonPrefix(_ tags: [StructuralTag]) -> String {
+        guard tags.count > 1, case .sequence(let first) = tags.first?.content,
+              case .literal(let text) = first.first else { return "" }
+        var prefix = text.utf8.prefix { $0 < 128 }
+        for tag in tags.dropFirst() {
+            guard case .sequence(let parts) = tag.content, case .literal(let lead) = parts.first else { return "" }
+            prefix = prefix.prefix(lead.utf8.count)
+            for (index, pair) in zip(prefix, lead.utf8).enumerated() where pair.0 != pair.1 {
+                prefix = prefix.prefix(index)
+                break
+            }
+            if prefix.isEmpty { return "" }
+        }
+        return String(decoding: prefix, as: UTF8.self)
+    }
+
     private func visitUncached(_ format: StructuralFormat, context: EndContext, depth: Int) throws(GrammarError) -> Int32 {
         switch format {
         case .literal(let text): return rule("const_string", literal(text))
@@ -172,17 +189,27 @@ final class StructuralTagConverter {
         case .tokenTriggeredTags(let triggers, let tags, let atLeastOne, let stopAfterFirst, let excludes):
             let ids = try resolved(triggers)
             guard !ids.isEmpty, !tags.isEmpty else { throw .conversion("tokenTriggeredTags requires triggers and tags") }
+            let prefix = atLeastOne && stopAfterFirst && ids.count == 1 ? commonPrefix(tags) : ""
             var groups: [Int32: [Int32]] = [:]
             var firstChoices: [Int32] = []
             for tag in tags {
                 guard case .token(let token) = tag.begin else { throw .conversion("Token-triggered tags require token format begins") }
                 let id = try resolve(token)
                 guard ids.contains(id) else { throw .conversion("Tag begin does not match a trigger token") }
-                let rest = sequence([ref(try visit(tag.content, context: self.context(tag), depth: depth + 1)), try end(tag)])
+                var content = tag.content
+                if !prefix.isEmpty, case .sequence(var parts) = content, case .literal(let lead) = parts.first {
+                    parts[0] = .literal(String(decoding: lead.utf8.dropFirst(prefix.utf8.count), as: UTF8.self))
+                    content = .sequence(parts)
+                }
+                let rest = sequence([ref(try visit(content, context: self.context(tag), depth: depth + 1)), try end(tag)])
                 groups[id, default: []].append(rest)
-                firstChoices.append(sequence([builder.addTokenSet([id]), rest]))
+                if prefix.isEmpty { firstChoices.append(sequence([builder.addTokenSet([id]), rest])) }
             }
             guard ids.allSatisfy({ groups[$0] != nil }) else { throw .conversion("Every trigger token must dispatch to a tag") }
+            if !prefix.isEmpty, let id = ids.first, let branches = groups[id] {
+                let names = rule("token_triggered_tags_group", choice(branches))
+                return rule("token_triggered_tags", sequence([builder.addTokenSet([id]), literal(prefix), ref(names)]))
+            }
             if atLeastOne && stopAfterFirst { return rule("token_triggered_tags", choice(firstChoices)) }
             let pairs = ids.map { ($0, rule("token_triggered_tags_group", choice(groups[$0]!))) }
             let dispatch = builder.addTokenTagDispatch(.init(triggerRulePairs: pairs, loopAfterDispatch: !stopAfterFirst, excludes: try resolved(excludes + context.tokens)))

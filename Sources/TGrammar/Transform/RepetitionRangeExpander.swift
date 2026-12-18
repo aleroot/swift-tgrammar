@@ -167,6 +167,8 @@ struct RepetitionRangeExpander {
         cacheKey.reserveCapacity(repeated.count + 4)
         cacheKey.append(Int64(repeated.kind.rawValue))
         for value in repeated { cacheKey.append(Int64(value)) }
+        // Release the expression slice before expansion appends to the same arena.
+        _ = consume repeated
         cacheKey.append(lower)
         cacheKey.append(upper)
         cacheKey.append(counted ? Int64(followByte.unsafelyUnwrapped) : -1)

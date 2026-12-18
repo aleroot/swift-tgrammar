@@ -7,6 +7,11 @@ struct GrammarBuilder {
     private var ruleIDsByName: [String: Int32] = [:]
     private var nextCountPerHint: [String: Int] = [:]
 
+    /// Reuse regex data across scalar rules without sharing their lookahead.
+    private var regexByLength: [Int: Int32] = [:]
+
+    var jsonStringProperty: Int32?
+
     init() {}
 
     /// Starts from an existing storage, e.g. to append rules to a copy of another grammar.
@@ -21,13 +26,18 @@ struct GrammarBuilder {
 
     @discardableResult
     mutating func addExpr(_ kind: GrammarExprKind, _ payload: some Collection<Int32>) -> Int32 {
-        storage.append(kind, payload)
+        guard kind == .regex else { return storage.append(kind, payload) }
+        let length = payload.count
+        if let id = regexByLength[length], storage.expr(id).data.elementsEqual(payload) { return id }
+        let id = storage.append(kind, payload)
+        regexByLength[length] = id
+        return id
     }
 
     /// Copies an expression record (possibly from another grammar) verbatim.
     @discardableResult
     mutating func addExpr(_ expr: GrammarExpr) -> Int32 {
-        storage.append(expr.kind, expr.data)
+        addExpr(expr.kind, expr.data)
     }
 
     mutating func addByteString(_ bytes: some Collection<UInt8>) -> Int32 {
@@ -46,7 +56,7 @@ struct GrammarBuilder {
         var payload: [Int32] = [isJSONString ? 1 : 0]
         payload.reserveCapacity(pattern.count &+ 1)
         for byte in pattern { payload.append(Int32(byte)) }
-        return storage.append(.regex, payload)
+        return addExpr(.regex, payload)
     }
 
     mutating func addSubstring(_ chunks: [[UInt8]]) -> Int32 {
