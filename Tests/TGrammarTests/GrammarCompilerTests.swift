@@ -71,6 +71,25 @@ struct GrammarCompilerTests {
         #expect(builder.storage.exprCount == 3)
     }
 
+    @Test func literalPrefixFilteringMatchesReplay() throws {
+        let grammar = try Grammar(ebnf: """
+        root ::= (key | accent) "!"
+        key ::= "a" [b-d] "z"
+        accent ::= "é"
+        """)
+        let tokens = ["a", "a", "aa", "ab", "acz", "adz!", "ae", "é", "é!", "ê", "!", "z"]
+            + (0 ..< AdaptiveTokenMask.bitsetThreshold).map { "x\($0)" }
+        let info = try TokenizerInfo(encodedVocab: tokens)
+        let compiled = try GrammarCompiler(tokenizerInfo: info).compile(grammar)
+        var matcher = GrammarMatcher(compiled, terminateWithoutStopToken: true)
+        var mask = TokenBitmask(vocabSize: tokens.count)
+        matcher.fillNextTokenBitmask(&mask)
+        for index in tokens.indices {
+            var replay = matcher
+            #expect(mask[index] == replay.acceptToken(Int32(index)))
+        }
+    }
+
     @Test func batchedMasksMatchReplayAcrossRuleBoundaries() throws {
         let keys = (0 ..< 37).map { "field_\($0)" }
         let rules = keys.enumerated().map { index, key in

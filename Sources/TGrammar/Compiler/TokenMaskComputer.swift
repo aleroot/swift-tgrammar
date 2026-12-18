@@ -114,7 +114,7 @@ struct TokenMaskComputer {
                 Self.edit(&acceptedOut) { SortedIntSet.formUnion(&$0, tokenEdgeAccepted) }
                 Self.edit(&uncertainOut) { SortedIntSet.subtract(&$0, tokenEdgeAccepted) }
             }
-            Self.edit(&rejectedOut) { SortedIntSet.subtract(&$0, tokenEdgeAccepted) }
+            if rejectedFilled { Self.edit(&rejectedOut) { SortedIntSet.subtract(&$0, tokenEdgeAccepted) } }
         }
         let mask = AdaptiveTokenMask(vocabSize: tokenizerInfo.vocabSize, sortedTokenIDs: tokenizerInfo.sortedTokenIDs, accepted: acceptedOut.elements,
                                      rejected: rejectedFilled ? rejectedOut.elements : nil, uncertain: uncertainOut.elements)
@@ -433,6 +433,32 @@ struct TokenMaskComputer {
         return (intervals, total)
     }
 
+    /// A fixed first byte followed by one mandatory byte range. Keep all one-byte tokens.
+    private func narrowLiteral(_ interval: Range<Int32>, bytes: UnsafeBufferPointer<UInt8>,
+                               offsets: UnsafeBufferPointer<UInt32>) -> [Range<Int32>]? {
+        let fsm = initialFSM
+        let edges = fsm.fsm.edges(of: initialState.elementID)
+        guard edges.count == 1, let first = edges.first, first.isCharRange, first.min == first.max,
+              !fsm.isEndState(first.target) else { return nil }
+        let next = fsm.fsm.edges(of: first.target)
+        guard next.count == 1, let second = next.first, second.isCharRange else { return nil }
+
+        var start = interval.lowerBound
+        while start < interval.upperBound, offsets[Int(start) + 1] - offsets[Int(start)] == 1 { start += 1 }
+        func lowerBound(_ byte: Int32, from lower: Int32) -> Int32 {
+            var low = lower, high = interval.upperBound
+            while low < high {
+                let mid = low + (high - low) / 2
+                if Int32(bytes[Int(offsets[Int(mid)]) + 1]) < byte { low = mid + 1 }
+                else { high = mid }
+            }
+            return low
+        }
+        let lower = lowerBound(second.min, from: start)
+        let upper = lowerBound(second.max + 1, from: lower)
+        return [interval.lowerBound ..< start, lower ..< upper]
+    }
+
     // MARK: Vocabulary replay
 
     /// Fills `accepted` / `rejected` / `uncertain`. Returns whether the rejected list is complete
@@ -445,7 +471,14 @@ struct TokenMaskComputer {
         let sortedCount = sorted.count
         let subtreeEnds = tokenizerInfo.trieSubtreeEnds
         let sortedIDs = tokenizerInfo.sortedTokenIDs
-        let (intervals, possibleCount) = Self.possibleTokenIntervals(tokenizerInfo.firstByteBounds, firstBytes)
+        let candidates = Self.possibleTokenIntervals(tokenizerInfo.firstByteBounds, firstBytes)
+        var intervals = candidates.intervals
+        var possibleCount = candidates.count
+        if intervals.count == 1, sortedCount - possibleCount >= AdaptiveTokenMask.bitsetThreshold,
+           let narrowed = narrowLiteral(intervals[0], bytes: bytes, offsets: offsets) {
+            intervals = narrowed
+            possibleCount = narrowed[0].count + narrowed[1].count
+        }
         // The walk appends once per vocabulary token; pointer-backed buffers avoid a checked
         // array write each time. Accepted tokens all lie in the intervals: one exact allocation
         // instead of a doubling chain (whose last step held 1.5x the list).
@@ -594,16 +627,18 @@ struct TokenMaskComputer {
                             acceptedByLookaheadOut.append(i)
                         }
                     } else {
-                        for j in i ..< rejectedRangeEnd {
-                            rejectedOut.append(j)
-                            rejectedByLookaheadOut.append(j)
+                        if fillRejected {
+                            for j in i ..< rejectedRangeEnd { rejectedOut.append(j) }
                         }
+                        for j in i ..< rejectedRangeEnd { rejectedByLookaheadOut.append(j) }
                         i = rejectedRangeEnd - 1
                     }
-                } else {
+                } else if fillRejected {
                     rejectedOut.append(i)
                     lastRejectedRange = rejectedRangeEnd
                     if rejectedOut.count >= AdaptiveTokenMask.bitsetThreshold { fillRejected = false }
+                } else {
+                    i = rejectedRangeEnd - 1
                 }
             }
             if intervalIndex != intervals.count - 1, fillRejected {

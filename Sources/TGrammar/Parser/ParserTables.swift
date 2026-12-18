@@ -51,6 +51,7 @@ final class ParserTables: @unchecked Sendable {
     let hasCharBudgetRules: Bool
     /// Whether the automaton has token or exclude-token edges (upstream's `has_token_edges`).
     let hasTokenEdges: Bool
+    let hasExcludeTokenEdges: Bool
     /// A superset of the bytes any scan can consume (automaton byte edges and byte-level
     /// expressions); a byte outside it is rejected in every state.
     let byteAlphabet: ByteSet
@@ -107,6 +108,7 @@ final class ParserTables: @unchecked Sendable {
         stateFlags.initialize(repeating: 0)
 
         var hasBudget = false, hasCharBudget = false, captureTracking = false, hiddenCapture = false
+        var hasExcludeToken = false
         var walker = ReachableStateWalker(complete)
         for (index, rule) in storage.rules.enumerated() {
             let ruleID = Int32(index)
@@ -139,7 +141,10 @@ final class ParserTables: @unchecked Sendable {
                     if edge.isCharRange || edge.isToken || edge.isExcludeToken {
                         stateFlag.insert(.scanable)
                         flags.insert(.hasMasks)
-                        if edge.isExcludeToken { stateFlag.insert(.hasExcludeToken) }
+                        if edge.isExcludeToken {
+                            stateFlag.insert(.hasExcludeToken)
+                            hasExcludeToken = true
+                        }
                     } else if edge.isRuleRef || edge.isEpsilon || edge.isRepeatRef {
                         stateFlag.insert(.nonTerminal)
                     }
@@ -157,6 +162,7 @@ final class ParserTables: @unchecked Sendable {
                 ruleFlagBits[index] |= RuleFlags.needsCaptureEvent.rawValue
             }
         }
+        hasExcludeTokenEdges = hasExcludeToken
         hasBudgetRules = hasBudget
         hasCharBudgetRules = hasCharBudget
         isCaptureTrackingEnabled = captureTracking

@@ -584,7 +584,7 @@ struct EarleyParser: Sendable {
     /// token whose first bytes finish a literal is taken by the region from that row. A negative
     /// `tokenID` only asks whether such a state exists.
     func findMidTokenExcludeEdgeRow(rows: Int, tokenID: Int32) -> Int {
-        guard tables.hasTokenEdges, rows > 0 else { return 0 }
+        guard tables.hasExcludeTokenEdges, rows > 0 else { return 0 }
         let size = scanableStateHistory.count
         for row in stride(from: rows, through: 1, by: -1) {
             for index in scanableStateHistory.indices(ofRow: size &- 1 &- (rows &- row)) {
