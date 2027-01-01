@@ -241,9 +241,7 @@ public final class TokenizerInfo: Sendable {
 
         // Sort regular tokens by their bytes.
         decoded.withUnsafeStorage { bytes, offsets in
-            regularIDs.sort { lhs, rhs in
-                Self.precedes(bytes, offsets, Int(lhs), Int(rhs))
-            }
+            Self.sortTokens(&regularIDs, bytes: bytes, offsets: offsets)
         }
         var sorted = ByteStringTable(capacity: regularIDs.count, byteCapacity: decoded.byteCount)
         for id in regularIDs { sorted.append(decoded[Int(id)]) }
@@ -366,14 +364,64 @@ public final class TokenizerInfo: Sendable {
         return detectedStopTokenBytes.contains { $0.count == count && $0.elementsEqual(token) }
     }
 
+    private static func sortTokens(
+        _ ids: inout [Int32], bytes: UnsafeBufferPointer<UInt8>, offsets: UnsafeBufferPointer<UInt32>
+    ) {
+        func less(_ lhs: Int32, _ rhs: Int32) -> Bool {
+            precedes(bytes, offsets, Int(lhs), Int(rhs))
+        }
+        // Small vocabularies cost less to sort directly than to initialize the radix tables.
+        guard ids.count >= 8192 else { ids.sort(by: less); return }
+        guard ids.indices.dropFirst().contains(where: { less(ids[$0], ids[$0 - 1]) }) else { return }
+
+        // Two stable radix passes order the first four bytes without repeated vocabulary lookups.
+        var keys = ids.map { id in
+            let start = Int(offsets[Int(id)])
+            let end = min(start + 4, Int(offsets[Int(id) + 1]))
+            var prefix: UInt32 = 0
+            for i in start ..< end { prefix |= UInt32(bytes[i]) << (24 - 8 * (i - start)) }
+            return (prefix: prefix, id: id)
+        }
+        var scratch = Array(repeating: keys[0], count: keys.count)
+        for shift in [0, 16] {
+            var next = [Int](repeating: 0, count: 1 << 16)
+            for key in keys { next[Int(key.prefix >> shift & 0xFFFF)] += 1 }
+            var start = 0
+            for bucket in next.indices {
+                let count = next[bucket]
+                next[bucket] = start
+                start += count
+            }
+            for key in keys {
+                let bucket = Int(key.prefix >> shift & 0xFFFF)
+                scratch[next[bucket]] = key
+                next[bucket] += 1
+            }
+            swap(&keys, &scratch)
+        }
+
+        // Equal prefixes match up to the shorter length. Length still distinguishes zero padding from a zero byte.
+        var first = 0
+        for i in keys.indices {
+            ids[i] = keys[i].id
+            if i + 1 == keys.count || keys[i].prefix != keys[i + 1].prefix {
+                if first < i {
+                    ids[first ... i].sort { precedes(bytes, offsets, Int($0), Int($1), skipping: 4) }
+                }
+                first = i + 1
+            }
+        }
+    }
+
     @inline(__always)
     private static func precedes(
-        _ bytes: UnsafeBufferPointer<UInt8>, _ offsets: UnsafeBufferPointer<UInt32>, _ lhs: Int, _ rhs: Int
+        _ bytes: UnsafeBufferPointer<UInt8>, _ offsets: UnsafeBufferPointer<UInt32>, _ lhs: Int, _ rhs: Int,
+        skipping prefixLength: Int = 0
     ) -> Bool {
         let lstart = Int(offsets[lhs]), llen = Int(offsets[lhs + 1]) - lstart
         let rstart = Int(offsets[rhs]), rlen = Int(offsets[rhs + 1]) - rstart
         let common = min(llen, rlen)
-        var i = 0
+        var i = prefixLength
         while i < common {
             let l = bytes[lstart + i], r = bytes[rstart + i]
             if l != r { return l < r }

@@ -138,6 +138,18 @@ struct TokenizerInfoTests {
             vocabType: .byteFallback, vocabSize: 10, stopTokenIDs: [0, 1], addPrefixSpace: true)
     }
 
+    @Test func largeVocabularyPreservesByteOrderAndDuplicateIDs() throws {
+        var pieces: [[UInt8]] = [[1, 0, 0], [1], [1, 0], [1], [], [255], [0, 0], [0]]
+        for i in (0 ..< 8192).reversed() {
+            pieces.append([UInt8(i % 256), 0, UInt8(i % 17), 255, UInt8(i / 256)])
+        }
+        pieces += [[1, 2, 3, 4, 5], [1, 2, 3, 4], [1, 2, 3, 4, 5]]
+        let info = try TokenizerInfo(encodedVocab: pieces, stopTokenIDs: [5])
+        let regular = pieces.indices.filter { !pieces[$0].isEmpty && $0 != 5 }
+        let expected = regular.sorted { pieces[$0].lexicographicallyPrecedes(pieces[$1]) }
+        #expect(info.sortedTokenIDs == expected.map { Int32($0) })
+    }
+
     @Test func sortedVocabularyAndTrieRanges() throws {
         let info = try fixture()
         #expect(info.stopTokenIDs == [0, 1])
